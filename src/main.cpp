@@ -1,4 +1,7 @@
 #include <Arduino.h>
+#include <ArduinoOTA.h>
+#include <GupWifi.h>
+#include <WiFi.h>
 
 
 ////////////////////////////////////////
@@ -74,8 +77,84 @@ float current_mA = 0;
 // float loadvoltage = 0;
 float power_mW = 0;
 
+// La configuration Wi-Fi est conservée en EEPROM par GupWiFi.
+GupWiFi wifiManager;
+constexpr char OtaHostname[] = "gup-voltmetre";
+
+void drawWifiStatus(const String &status)
+{
+    mylcd.setFont(Terminal6x8);
+    mylcd.fillRectangle(0, LargScreen - 8, HautScreen, LargScreen, COLOR_BLACK);
+    mylcd.drawText(0, LargScreen - 8, status, COLOR_GREENYELLOW);
+}
+
+void drawWifiConfigScreen()
+{
+    mylcd.setBackgroundColor(COLOR_BLACK);
+    mylcd.setFont(Terminal6x8);
+    mylcd.fillRectangle(0, 0, HautScreen, LargScreen, COLOR_BLACK);
+    mylcd.drawText(0, 0, "Mode Wifi config.", COLOR_GREENYELLOW);
+    mylcd.drawText(0, 24, String("Reseau: ") + wifiManager.NomServeur, COLOR_WHITE);
+    mylcd.drawText(0, 40, String("Code: ") + wifiManager.MotDePasseServeur, COLOR_WHITE);
+    mylcd.drawText(0, 64, "Navigateur:", COLOR_LIGHTCYAN);
+    mylcd.drawText(0, 80, "http://192.168.4.1", COLOR_LIGHTCYAN);
+    mylcd.drawText(0, 112, "Saisir le WiFi local.", COLOR_WHITE);
+    mylcd.drawText(0, 136, "Redemarrage auto", COLOR_GREENYELLOW);
+    mylcd.drawText(0, 152, "apres validation.", COLOR_GREENYELLOW);
+}
+
+void initOTA(bool forceWifiConfig)
+{
+    drawWifiStatus("WiFi: lecture configuration");
+    wifiManager.Init(0);
+
+    if (forceWifiConfig)
+    {
+        Serial.println("Wi-Fi configuration requested by PinBoutonSS");
+        drawWifiConfigScreen();
+        wifiManager.setupWiFi(); // Le portail redémarre l'ESP32 après sauvegarde.
+    }
+
+    drawWifiStatus("WiFi: connexion en cours");
+    if (!wifiManager.TryConnection())
+    {
+        Serial.println("Wi-Fi unavailable; opening Gup-Config portal");
+        drawWifiConfigScreen();
+        wifiManager.setupWiFi(); // Le portail redémarre l'ESP32 après sauvegarde.
+    }
+
+    WiFi.setAutoReconnect(true);
+    ArduinoOTA.setHostname(OtaHostname);
+
+#ifdef OTA_PASSWORD
+    ArduinoOTA.setPassword(OTA_PASSWORD);
+#endif
+
+    ArduinoOTA.onStart([]()
+                       { Serial.println("OTA update started"); });
+    ArduinoOTA.onEnd([]()
+                     { Serial.println("OTA update finished"); });
+    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total)
+                          { Serial.printf("OTA: %u%%\r", (progress * 100) / total); });
+    ArduinoOTA.onError([](ota_error_t error)
+                       { Serial.printf("OTA error: %u\n", error); });
+
+    ArduinoOTA.begin();
+    Serial.printf("OTA ready: %s.local (%s)\n", OtaHostname, WiFi.localIP().toString().c_str());
+    drawWifiStatus(String("WiFi OK IP ") + WiFi.localIP().toString());
+    delay(1000);
+}
+
+inline void handleOTA()
+{
+    ArduinoOTA.handle();
+}
+
 void setup()
 {
+    pinMode(PinBoutonSS, INPUT_PULLUP);
+    const bool forceWifiConfig = digitalRead(PinBoutonSS) == LOW;
+
     Serial.begin(115200);
     delay(500);
     Serial.println("--- GUP SYSTEM READY ---");
@@ -100,9 +179,14 @@ void setup()
     // entre deux affichages
     timer_display.Init(1000);
 
+    // Démarre le réseau avant le reste pour garder l'OTA disponible en cas
+    // d'erreur d'initialisation d'un périphérique.
+    initOTA(forceWifiConfig);
+
     //Configuration INA219
     while (!Serial)
     {
+        handleOTA();
         delay(10);
     } // Attente de l'ouverture du moniteur série
 
@@ -114,6 +198,7 @@ void setup()
         mylcd.println("Erreur: INA219 introuvable");
         while (1)
         {
+            handleOTA();
             delay(10);
         }
     }
@@ -138,6 +223,8 @@ void setup()
 
 void loop()
 {
+    handleOTA();
+
     BoutonStartStop.Surveille();
     BoutonMoins.Surveille();
     if (BoutonStartStop.EventBouton())
@@ -269,6 +356,8 @@ void loop()
         
         while (FlagAnalyseCurseur)
         {
+            handleOTA();
+
             // en mode Curseur bouclé
             BoutonMoins.Surveille();
             BoutonStartStop.Surveille();
