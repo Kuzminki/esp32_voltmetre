@@ -1,0 +1,681 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101923">
+  <title>Maquette — Voltmètre Gup</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #101923;
+      --panel: #192633;
+      --panel-raised: #1e2e3d;
+      --line: #2b3a49;
+      --text: #edf4fa;
+      --muted: #a8bac8;
+      --blue: #68b9ff;
+      --green: #71e0a1;
+      --red: #ff8290;
+      --purple: #a787ff;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      min-width: 320px;
+      min-height: 100vh;
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 16px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    button, input { font: inherit; }
+    button { color: inherit; }
+
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(230px, .82fr) minmax(440px, 1.72fr) minmax(235px, .88fr);
+      grid-template-rows: minmax(0, 1fr) auto;
+      grid-template-areas: "settings scope measures" "settings cursor actions";
+      gap: 14px;
+      width: min(100% - 36px, 1600px);
+      min-height: min(760px, calc(100vh - 40px));
+      margin: 20px auto;
+      align-items: stretch;
+    }
+
+    .panel {
+      min-width: 0;
+      padding: 18px;
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      background: var(--panel);
+      box-shadow: 0 12px 28px rgb(0 0 0 / 12%);
+    }
+    .settings { grid-area: settings; }
+    .scope { grid-area: scope; }
+    .measurements { grid-area: measures; }
+    .cursor-controls { grid-area: cursor; }
+    .actions { grid-area: actions; }
+
+    .panel-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 0 0 16px;
+    }
+    h1, h2, p { margin-top: 0; }
+    h1, h2 { margin-bottom: 0; font-size: 1.2rem; line-height: 1.2; }
+    h1 { font-size: 1.3rem; }
+    .eyebrow, .muted { color: var(--muted); }
+    .eyebrow { margin: 5px 0 0; font-size: .84rem; }
+    .badge {
+      flex: 0 0 auto;
+      padding: 6px 10px;
+      border: 1px solid #536374;
+      border-radius: 999px;
+      background: #334454;
+      font-size: .76rem;
+      font-weight: 750;
+      letter-spacing: .055em;
+    }
+    .badge.record { border-color: #a46535; background: #633e22; color: #ffe0ad; }
+    .badge.cursor { border-color: #3e8b68; background: #214b3a; color: #b4ffcf; }
+
+    .settings {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .settings .panel-heading { margin-bottom: 0; }
+    .setting-group { display: grid; gap: 12px; }
+    .setting-label {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      font-weight: 650;
+    }
+    output { color: var(--blue); font-variant-numeric: tabular-nums; }
+    input[type="range"] {
+      width: 100%;
+      margin: 2px 0 0;
+      accent-color: var(--blue);
+    }
+    fieldset {
+      display: grid;
+      gap: 9px;
+      margin: 0;
+      padding: 13px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+    }
+    legend { padding: 0 5px; color: var(--muted); font-size: .88rem; }
+    fieldset label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+    fieldset input { accent-color: var(--blue); }
+    .hint { margin: auto 0 0; color: var(--muted); font-size: .83rem; }
+
+    .button {
+      min-height: 46px;
+      padding: 10px 14px;
+      border: 1px solid #425467;
+      border-radius: 11px;
+      background: #2b4357;
+      color: var(--text);
+      font-weight: 700;
+      cursor: pointer;
+      transition: filter .14s ease, transform .14s ease, border-color .14s ease;
+    }
+    .button:hover:not(:disabled) { filter: brightness(1.14); }
+    .button:active:not(:disabled) { transform: translateY(1px); }
+    .button:focus-visible, input:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+    .button:disabled { cursor: not-allowed; opacity: .42; }
+    .button.primary { border-color: #328257; background: #246744; }
+    .button.danger { border-color: #834650; background: #653741; }
+    .button.scale-toggle { width: 100%; text-align: left; }
+    .button.cursor-enter { border-color: #745bc0; background: #52399b; }
+    .button.cursor-exit { border-color: #a45361; background: #843f4d; }
+    .button.repeat { touch-action: none; user-select: none; -webkit-user-select: none; }
+
+    .scope { display: flex; flex-direction: column; }
+    .scope .panel-heading { margin-bottom: 8px; }
+    .scope-meta { color: var(--muted); font-size: .84rem; font-variant-numeric: tabular-nums; }
+    .chart-wrap {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 340px;
+      height: clamp(340px, 58vh, 620px);
+      overflow: hidden;
+      border: 1px solid #293b4a;
+      border-radius: 13px;
+      background: #121d27;
+    }
+    canvas { display: block; width: 100%; height: 100%; touch-action: manipulation; }
+    .cursor-readout {
+      min-height: 1.45em;
+      margin: 10px 2px 0;
+      color: var(--green);
+      font-size: .9rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .cursor-controls { display: flex; align-items: center; gap: 10px; }
+    .cursor-controls .button:first-child { flex: 1.2 1 200px; }
+    .cursor-controls .repeat { flex: 1 1 145px; }
+
+    .measure-list { display: grid; gap: 0; margin: 0; }
+    .measurement {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .measurement:last-child { border-bottom: 0; padding-bottom: 2px; }
+    .measurement dt { color: var(--muted); }
+    .measurement dd {
+      margin: 0;
+      font-size: clamp(1.05rem, 1.4vw, 1.35rem);
+      font-weight: 750;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .actions { display: flex; flex-direction: column; justify-content: center; gap: 0; }
+    .action-buttons { display: flex; gap: 10px; }
+    .action-buttons .button { flex: 1 1 0; }
+    .action-message { display: block; min-height: 1.3em; margin: 8px 2px 0; color: var(--muted); font-size: .82rem; }
+
+    @media (max-width: 1080px) {
+      .layout {
+        grid-template-columns: minmax(0, 1fr) minmax(220px, .55fr);
+        grid-template-rows: auto auto auto auto;
+        grid-template-areas: "scope scope" "cursor cursor" "settings measures" "settings actions";
+        min-height: 0;
+      }
+      .chart-wrap { height: clamp(280px, 45vh, 460px); }
+      .settings { grid-row: span 2; }
+    }
+    @media (max-width: 700px) {
+      .layout {
+        display: flex;
+        flex-direction: column;
+        width: min(100% - 20px, 600px);
+        margin: 10px auto;
+        gap: 10px;
+      }
+      .panel { padding: 15px; border-radius: 15px; }
+      .chart-wrap { min-height: 230px; height: 42vh; }
+      .cursor-controls { flex-wrap: wrap; }
+      .cursor-controls .button { flex: 1 1 42%; }
+      .cursor-controls .button:first-child { flex: 1 1 100%; }
+      .settings { gap: 16px; }
+      .hint { margin-top: 0; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <main class="layout" aria-label="Maquette du voltmètre">
+    <section class="panel settings" aria-labelledby="settings-title">
+      <div class="panel-heading">
+        <div>
+          <h1 id="settings-title">Réglages</h1>
+          <p class="eyebrow">Avant l’enregistrement</p>
+        </div>
+      </div>
+
+      <div class="setting-group">
+        <button class="button scale-toggle" id="scale-toggle" type="button" aria-pressed="false">Échelle Y : fixe</button>
+        <div id="fixed-bounds" class="setting-group">
+          <div class="setting-group">
+            <label class="setting-label" for="ymin"><span>Vmin</span><output id="ymin-value" for="ymin">0,0 V</output></label>
+            <input id="ymin" type="range" min="0" max="31.9" step="0.1" value="0">
+          </div>
+          <div class="setting-group">
+            <label class="setting-label" for="ymax"><span>Vmax</span><output id="ymax-value" for="ymax">32,0 V</output></label>
+            <input id="ymax" type="range" min="0.1" max="32" step="0.1" value="32">
+          </div>
+        </div>
+      </div>
+
+      <fieldset>
+        <legend>Fréquence d’échantillonnage</legend>
+        <label><input type="radio" name="sample-rate" value="1"> 1 Hz</label>
+        <label><input type="radio" name="sample-rate" value="2"> 2 Hz</label>
+        <label><input type="radio" name="sample-rate" value="5"> 5 Hz</label>
+        <label><input type="radio" name="sample-rate" value="10" checked> 10 Hz</label>
+      </fieldset>
+
+      <p class="hint">Les réglages de démonstration restent modifiables avant l’enregistrement.</p>
+    </section>
+
+    <section class="panel scope" aria-labelledby="scope-title">
+      <div class="panel-heading">
+        <div>
+          <h2 id="scope-title">Scope</h2>
+          <p class="eyebrow">Tension en fonction du temps</p>
+        </div>
+        <span id="point-count" class="scope-meta">0 point</span>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="plot" aria-label="Tracé fictif de tension en fonction du temps"></canvas>
+      </div>
+      <p id="cursor-readout" class="cursor-readout" aria-live="polite">Données de démonstration — aucun appareil connecté.</p>
+    </section>
+
+    <section class="panel cursor-controls" aria-label="Commandes du curseur">
+      <button class="button cursor-enter" id="cursor-toggle" type="button">Mode curseur</button>
+      <button class="button repeat" id="previous" type="button" aria-label="Point précédent">◀ Précédent</button>
+      <button class="button repeat" id="next" type="button" aria-label="Point suivant">Suivant ▶</button>
+    </section>
+
+    <section class="panel measurements" aria-labelledby="measurements-title">
+      <div class="panel-heading">
+        <h2 id="measurements-title">Mesures</h2>
+        <span id="mode" class="badge">ATTENTE</span>
+      </div>
+      <dl class="measure-list">
+        <div class="measurement"><dt>Tension</dt><dd id="voltage">— V</dd></div>
+        <div class="measurement"><dt>Courant</dt><dd id="current">— mA</dd></div>
+        <div class="measurement"><dt>Puissance</dt><dd id="power">— mW</dd></div>
+      </dl>
+    </section>
+
+    <section class="panel actions" aria-label="Commandes d’enregistrement">
+      <div class="action-buttons">
+        <button class="button primary" id="record-toggle" type="button">Démarrer</button>
+        <button class="button danger" id="erase" type="button">Effacer</button>
+      </div>
+      <span id="action-message" class="action-message" role="status"></span>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+      const canvas = $("plot");
+      const ctx = canvas.getContext("2d");
+      const sampleRateInputs = [...document.querySelectorAll('input[name="sample-rate"]')];
+      const maxSensorVoltage = 32;
+      let points = Array.from({ length: 64 }, (_, index) => {
+        const time = index * 0.1;
+        return { time, voltage: demoVoltage(time) };
+      });
+      let mode = "wait";
+      let cursorIndex = -1;
+      let scaleMode = "fixed";
+      let fixedYMin = 0;
+      let fixedYMax = 32;
+      let samplingRateHz = 10;
+      let currentMilliamp = 84.7;
+      let sampleTimer = null;
+      let recordStartedAt = null;
+
+      function demoVoltage(time) {
+        return 12.4 + Math.sin(time * 1.8) * 0.85 + Math.sin(time * 4.7) * 0.12;
+      }
+
+      function format(value, decimals = 1) {
+        return Number(value).toLocaleString("fr-FR", {
+          minimumFractionDigits: decimals,
+          maximumFractionDigits: decimals
+        });
+      }
+
+      function setMessage(message) {
+        $("action-message").textContent = message;
+      }
+
+      function currentVoltage() {
+        return points.length ? points[points.length - 1].voltage : 0;
+      }
+
+      function updateReadings() {
+        if (!points.length) {
+          $("voltage").textContent = "— V";
+          $("current").textContent = "— mA";
+          $("power").textContent = "— mW";
+          return;
+        }
+        const voltage = currentVoltage();
+        const powerMilliwatt = voltage * currentMilliamp;
+        $("voltage").textContent = `${format(voltage, 3)} V`;
+        $("current").textContent = `${format(currentMilliamp, 1)} mA`;
+        $("power").textContent = `${format(powerMilliwatt, 1)} mW`;
+      }
+
+      function updateBounds(changed) {
+        const minInput = $("ymin");
+        const maxInput = $("ymax");
+        let minValue = Number(minInput.value);
+        let maxValue = Number(maxInput.value);
+
+        if (changed === "min" && minValue >= maxValue) {
+          minValue = Math.max(0, Math.round((maxValue - 0.1) * 10) / 10);
+        }
+        if (changed === "max" && maxValue <= minValue) {
+          maxValue = Math.min(maxSensorVoltage, Math.round((minValue + 0.1) * 10) / 10);
+        }
+
+        minInput.max = (maxValue - 0.1).toFixed(1);
+        maxInput.min = (minValue + 0.1).toFixed(1);
+        minInput.value = minValue.toFixed(1);
+        maxInput.value = maxValue.toFixed(1);
+        fixedYMin = minValue;
+        fixedYMax = maxValue;
+        $("ymin-value").value = `${format(minValue)} V`;
+        $("ymax-value").value = `${format(maxValue)} V`;
+        drawChart();
+      }
+
+      function chartBounds() {
+        if (scaleMode === "fixed") return { min: fixedYMin, max: fixedYMax };
+        if (!points.length) return { min: 0, max: maxSensorVoltage };
+        const values = points.map((point) => point.voltage);
+        const low = Math.max(0, Math.min(...values));
+        const high = Math.min(maxSensorVoltage, Math.max(...values));
+        const padding = Math.max((high - low) * 0.14, 0.15);
+        return {
+          min: Math.max(0, low - padding),
+          max: Math.min(maxSensorVoltage, high + padding)
+        };
+      }
+
+      function drawChart() {
+        const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.round(rect.width * dpr);
+        canvas.height = Math.round(rect.height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, rect.width, rect.height);
+
+        const plot = { left: 56, right: rect.width - 18, top: 18, bottom: rect.height - 38 };
+        const width = plot.right - plot.left;
+        const height = plot.bottom - plot.top;
+        if (width <= 0 || height <= 0) return;
+        const lastTime = points.length ? points[points.length - 1].time : 8;
+        const xMin = Math.max(0, lastTime - 8);
+        const xMax = Math.max(8, lastTime);
+        const bounds = chartBounds();
+        const yRange = Math.max(0.1, bounds.max - bounds.min);
+        const x = (time) => plot.left + ((time - xMin) / (xMax - xMin)) * width;
+        const y = (voltage) => plot.bottom - ((voltage - bounds.min) / yRange) * height;
+
+        ctx.font = "12px system-ui, sans-serif";
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = "#2b3a49";
+        ctx.fillStyle = "#a8bac8";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        for (let tick = 0; tick <= 4; tick += 1) {
+          const value = bounds.min + (yRange * tick) / 4;
+          const yy = y(value);
+          ctx.beginPath();
+          ctx.moveTo(plot.left, yy);
+          ctx.lineTo(plot.right, yy);
+          ctx.stroke();
+          ctx.fillText(`${format(value, 1)} V`, plot.left - 9, yy);
+        }
+
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        for (let tick = 0; tick <= 4; tick += 1) {
+          const time = xMin + ((xMax - xMin) * tick) / 4;
+          const xx = x(time);
+          ctx.beginPath();
+          ctx.moveTo(xx, plot.top);
+          ctx.lineTo(xx, plot.bottom);
+          ctx.stroke();
+          ctx.fillText(`${format(time, 1)} s`, xx, plot.bottom + 10);
+        }
+
+        if (points.length) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(plot.left, plot.top, width, height);
+          ctx.clip();
+          ctx.beginPath();
+          points.forEach((point, index) => {
+            if (index === 0) ctx.moveTo(x(point.time), y(point.voltage));
+            else ctx.lineTo(x(point.time), y(point.voltage));
+          });
+          ctx.strokeStyle = "#68b9ff";
+          ctx.lineWidth = 2.5;
+          ctx.lineJoin = "round";
+          ctx.stroke();
+
+          if (mode === "cursor" && cursorIndex >= 0 && points[cursorIndex]) {
+            const point = points[cursorIndex];
+            const cursorX = x(point.time);
+            const cursorY = y(point.voltage);
+            ctx.beginPath();
+            ctx.moveTo(cursorX, plot.top);
+            ctx.lineTo(cursorX, plot.bottom);
+            ctx.strokeStyle = "#71e0a1";
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([5, 5]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.arc(cursorX, cursorY, 5, 0, Math.PI * 2);
+            ctx.fillStyle = "#71e0a1";
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+
+        const count = points.length;
+        $("point-count").textContent = `${count} ${count === 1 ? "point" : "points"}`;
+      }
+
+      function render() {
+        const modeBadge = $("mode");
+        modeBadge.textContent = mode === "record" ? "ENREGISTREMENT" : mode === "cursor" ? "CURSEUR" : "ATTENTE";
+        modeBadge.className = `badge${mode === "record" ? " record" : mode === "cursor" ? " cursor" : ""}`;
+
+        const cursorToggle = $("cursor-toggle");
+        const inCursorMode = mode === "cursor";
+        cursorToggle.textContent = inCursorMode ? "Quitter le curseur" : "Mode curseur";
+        cursorToggle.className = `button ${inCursorMode ? "cursor-exit" : "cursor-enter"}`;
+        cursorToggle.disabled = mode === "record" || (!inCursorMode && points.length === 0);
+        $("previous").disabled = !inCursorMode || cursorIndex <= 0;
+        $("next").disabled = !inCursorMode || cursorIndex >= points.length - 1;
+        $("record-toggle").textContent = mode === "record" ? "Arrêter" : "Démarrer";
+        $("record-toggle").className = `button ${mode === "record" ? "danger" : "primary"}`;
+        $("record-toggle").disabled = inCursorMode;
+        $("erase").disabled = points.length === 0;
+
+        $("scale-toggle").textContent = `Échelle Y : ${scaleMode === "auto" ? "automatique" : "fixe"}`;
+        $("scale-toggle").setAttribute("aria-pressed", String(scaleMode === "auto"));
+        $("fixed-bounds").hidden = scaleMode === "auto";
+        $("ymin").disabled = mode !== "wait" || scaleMode === "auto";
+        $("ymax").disabled = mode !== "wait" || scaleMode === "auto";
+        $("scale-toggle").disabled = mode !== "wait";
+        sampleRateInputs.forEach((input) => {
+          input.disabled = mode !== "wait";
+          input.checked = Number(input.value) === samplingRateHz;
+        });
+
+        updateReadings();
+        updateCursorReadout();
+        drawChart();
+      }
+
+      function updateCursorReadout() {
+        const output = $("cursor-readout");
+        if (mode !== "cursor" || cursorIndex < 0 || !points[cursorIndex]) {
+          output.textContent = mode === "record"
+            ? "Enregistrement de démonstration en cours…"
+            : "Données de démonstration — aucun appareil connecté.";
+          return;
+        }
+        const point = points[cursorIndex];
+        output.textContent = `Point ${cursorIndex + 1} — ${format(point.time, 2)} s, ${format(point.voltage, 3)} V`;
+      }
+
+      function setMode(nextMode) {
+        mode = nextMode;
+        if (sampleTimer !== null) {
+          clearInterval(sampleTimer);
+          sampleTimer = null;
+        }
+        if (mode === "record") {
+          points = [];
+          cursorIndex = -1;
+          currentMilliamp = 84.7;
+          recordStartedAt = performance.now();
+          points.push({ time: 0, voltage: demoVoltage(0) });
+          sampleTimer = setInterval(addDemoPoint, 1000 / samplingRateHz);
+          setMessage("Nouvel enregistrement simulé — temps remis à 0 s");
+        } else if (mode === "cursor") {
+          cursorIndex = points.length - 1;
+          setMessage("Mode curseur simulé");
+        } else {
+          recordStartedAt = null;
+          setMessage("Aucune commande envoyée à l’appareil");
+        }
+        render();
+      }
+
+      function addDemoPoint() {
+        if (mode !== "record" || recordStartedAt === null) return;
+        const time = (performance.now() - recordStartedAt) / 1000;
+        const last = points[points.length - 1];
+        if (last && time <= last.time) return;
+        points.push({ time, voltage: demoVoltage(time) });
+        currentMilliamp = 84.7 + Math.sin(time * 0.7) * 4.2;
+        if (points.length > 260) {
+          points.shift();
+          if (cursorIndex >= 0) cursorIndex -= 1;
+        }
+        render();
+      }
+
+      function moveCursor(delta) {
+        if (mode !== "cursor" || !points.length) return;
+        cursorIndex = Math.max(0, Math.min(points.length - 1, cursorIndex + delta));
+        setMessage("Curseur déplacé dans le tracé fictif");
+        render();
+      }
+
+      function bindRepeat(button, delta) {
+        let holdTimer = null;
+        let repeatTimer = null;
+        let pressed = false;
+        let longPress = false;
+        let suppressClick = false;
+
+        const stop = () => {
+          pressed = false;
+          if (holdTimer !== null) clearTimeout(holdTimer);
+          if (repeatTimer !== null) clearTimeout(repeatTimer);
+          holdTimer = null;
+          repeatTimer = null;
+          if (longPress) {
+            suppressClick = true;
+            setTimeout(() => { suppressClick = false; }, 350);
+          }
+        };
+        const repeatStep = () => {
+          if (!pressed || button.disabled) return;
+          moveCursor(delta);
+          repeatTimer = setTimeout(repeatStep, 125);
+        };
+
+        button.addEventListener("pointerdown", (event) => {
+          if (event.button !== 0 || button.disabled) return;
+          pressed = true;
+          longPress = false;
+          if (button.setPointerCapture) button.setPointerCapture(event.pointerId);
+          holdTimer = setTimeout(() => {
+            holdTimer = null;
+            longPress = true;
+            repeatStep();
+          }, 380);
+        });
+        button.addEventListener("pointerup", stop);
+        button.addEventListener("pointercancel", stop);
+        button.addEventListener("lostpointercapture", stop);
+        button.addEventListener("click", (event) => {
+          if (suppressClick) {
+            event.preventDefault();
+            suppressClick = false;
+            return;
+          }
+          moveCursor(delta);
+        });
+        button.addEventListener("contextmenu", (event) => event.preventDefault());
+      }
+
+      function selectNearestPoint(event) {
+        if (mode !== "cursor" || !points.length) return;
+        const rect = canvas.getBoundingClientRect();
+        const bounds = chartBounds();
+        const plot = { left: 56, right: rect.width - 18 };
+        const lastTime = points[points.length - 1].time;
+        const xMin = Math.max(0, lastTime - 8);
+        const xMax = Math.max(8, lastTime);
+        const pointerX = event.clientX - rect.left;
+        let bestIndex = -1;
+        let bestDistance = Infinity;
+        points.forEach((point, index) => {
+          const pointX = plot.left + ((point.time - xMin) / (xMax - xMin)) * (plot.right - plot.left);
+          const distance = Math.abs(pointX - pointerX);
+          if (distance < bestDistance) {
+            bestDistance = distance;
+            bestIndex = index;
+          }
+        });
+        if (bestIndex >= 0) {
+          cursorIndex = bestIndex;
+          setMessage(`Échelle visible : ${format(bounds.min)}–${format(bounds.max)} V`);
+          render();
+        }
+      }
+
+      $("scale-toggle").addEventListener("click", () => {
+        if (mode !== "wait") return;
+        scaleMode = scaleMode === "fixed" ? "auto" : "fixed";
+        render();
+      });
+      $("ymin").addEventListener("input", () => updateBounds("min"));
+      $("ymax").addEventListener("input", () => updateBounds("max"));
+      sampleRateInputs.forEach((input) => input.addEventListener("change", () => {
+        samplingRateHz = Number(input.value);
+        if (mode === "record") {
+          clearInterval(sampleTimer);
+          sampleTimer = setInterval(addDemoPoint, 1000 / samplingRateHz);
+        }
+        setMessage(`Fréquence de démonstration : ${samplingRateHz} Hz`);
+        render();
+      }));
+      $("record-toggle").addEventListener("click", () => setMode(mode === "record" ? "wait" : "record"));
+      $("cursor-toggle").addEventListener("click", () => setMode(mode === "cursor" ? "wait" : "cursor"));
+      $("erase").addEventListener("click", () => {
+        if (sampleTimer !== null) {
+          clearInterval(sampleTimer);
+          sampleTimer = null;
+        }
+        points = [];
+        cursorIndex = -1;
+        currentMilliamp = 0;
+        mode = "wait";
+        recordStartedAt = null;
+        setMessage("Tracé fictif effacé");
+        render();
+      });
+      $("plot").addEventListener("pointerdown", selectNearestPoint);
+      bindRepeat($("previous"), -1);
+      bindRepeat($("next"), 1);
+      window.addEventListener("resize", drawChart);
+
+      updateBounds();
+      render();
+    })();
+  </script>
+</body>
+</html>

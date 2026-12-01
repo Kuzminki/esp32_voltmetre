@@ -88,6 +88,11 @@ enum class RuntimeMode
 RuntimeMode runtimeMode = RuntimeMode::Wait;
 int cursorIndex = -1;
 bool webAddressVisible = false;
+unsigned long recordStartMillis = 0;
+bool autoScaleYEnabled = false;
+float fixedYMin = 0.0f;
+float fixedYMax = 32.0f;
+int samplingRateHz = 10;
 
 // La configuration Wi-Fi est conservée en EEPROM par GupWiFi.
 GupWiFi wifiManager;
@@ -103,65 +108,112 @@ const char WebScopePage[] PROGMEM = R"rawliteral(
   <title>Voltmètre Gup</title>
   <style>
     :root{color-scheme:dark;--bg:#101923;--panel:#192633;--line:#2b3a49;--text:#edf4fa;--muted:#a8bac8;--blue:#68b9ff;--green:#71e0a1;--orange:#ffca70}
-    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px system-ui,-apple-system,sans-serif}
-    main{width:min(100% - 24px,900px);margin:24px auto 40px}h1{font-size:1.45rem;margin:0 0 4px}.subtitle{color:var(--muted);margin:0 0 18px}
-    .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0}
-    .top{display:flex;align-items:center;justify-content:space-between;gap:12px}.badge{border-radius:999px;padding:6px 12px;background:#334454;font-weight:700;font-size:.86rem}
-    .badge.record{background:#633e22;color:#ffe0ad}.badge.cursor{background:#214b3a;color:#b4ffcf}
-    .readings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px}.reading{padding:12px;border:1px solid var(--line);border-radius:10px}.label{display:block;color:var(--muted);font-size:.82rem}.value{font-size:1.45rem;font-variant-numeric:tabular-nums}
-    .chart-wrap{height:340px;width:100%;touch-action:manipulation}canvas{width:100%;height:100%;display:block;touch-action:manipulation;cursor:crosshair}
-    .cursor-value{color:var(--green);min-height:1.5em;margin-top:8px;font-variant-numeric:tabular-nums}
-    .controls{display:flex;flex-wrap:wrap;gap:9px}.controls button{border:0;border-radius:9px;padding:11px 15px;font:inherit;font-weight:650;background:#2b4357;color:var(--text);cursor:pointer}.controls button.primary{background:#1766a1}.controls button.danger{background:#793e39}.controls button:disabled{opacity:.45;cursor:not-allowed}
-    .hint{color:var(--muted);font-size:.86rem;margin:12px 0 0}.error{color:#ff9b91;min-height:1.25em;font-size:.9rem}.success{color:var(--green);min-height:1.25em;font-size:.9rem}
-    @media(max-width:520px){main{margin-top:16px}.panel{padding:12px}.chart-wrap{height:290px}.value{font-size:1.25rem}.controls button{flex:1 1 calc(50% - 9px)}}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 system-ui,-apple-system,sans-serif}
+    button,input{font:inherit}button{color:inherit}
+    main{display:grid;grid-template-columns:minmax(230px,.82fr) minmax(440px,1.72fr) minmax(235px,.88fr);grid-template-rows:minmax(0,1fr) auto;grid-template-areas:"settings scope state" "settings cursor actions";gap:14px;width:min(calc(100% - 36px),1600px);min-height:min(760px,calc(100vh - 40px));margin:20px auto;align-items:stretch}
+    .panel{min-width:0;padding:18px;border:1px solid var(--line);border-radius:18px;background:var(--panel);box-shadow:0 12px 28px rgb(0 0 0 / 12%)}
+    #settings{grid-area:settings;display:flex;flex-direction:column;gap:20px}#scope{grid-area:scope;display:flex;flex-direction:column}#state{grid-area:state}#cursor-controls{grid-area:cursor}#actions{grid-area:actions}
+    .panel-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 16px}h1,h2,p{margin-top:0}h1,h2{margin-bottom:0;font-size:1.2rem;line-height:1.2}h1{font-size:1.3rem}.eyebrow,.muted{color:var(--muted)}.eyebrow{margin:5px 0 0;font-size:.84rem}
+    .badge{flex:0 0 auto;padding:6px 10px;border:1px solid #536374;border-radius:999px;background:#334454;font-size:.76rem;font-weight:750;letter-spacing:.055em}.badge.record{border-color:#a46535;background:#633e22;color:#ffe0ad}.badge.cursor{border-color:#3e8b68;background:#214b3a;color:#b4ffcf}
+    .setting-group{display:grid;gap:12px}.setting-label{display:flex;align-items:baseline;justify-content:space-between;gap:12px;font-weight:650}output{color:var(--blue);font-variant-numeric:tabular-nums}
+    input[type=range]{width:100%;margin:2px 0 0;accent-color:var(--blue)}fieldset{display:grid;gap:9px;margin:0;padding:13px;border:1px solid var(--line);border-radius:12px}legend{padding:0 5px;color:var(--muted);font-size:.88rem}fieldset label{display:flex;align-items:center;gap:8px;cursor:pointer}fieldset input{accent-color:var(--blue)}
+    .hint{margin:8px 0 0;color:var(--muted);font-size:.83rem}#settings .hint{margin:auto 0 0}
+    .button{min-height:46px;padding:10px 14px;border:1px solid #425467;border-radius:11px;background:#2b4357;color:var(--text);font-weight:700;cursor:pointer;transition:filter .14s ease,transform .14s ease}.button:hover:not(:disabled){filter:brightness(1.14)}.button:active:not(:disabled){transform:translateY(1px)}.button:focus-visible,input:focus-visible{outline:3px solid var(--blue);outline-offset:2px}.button:disabled{cursor:not-allowed;opacity:.42}.button.primary{border-color:#328257;background:#246744}.button.danger{border-color:#834650;background:#653741}.button.cursor-enter{border-color:#745bc0;background:#52399b}.button.cursor-exit{border-color:#a45361;background:#843f4d}.button.repeat{touch-action:none;user-select:none;-webkit-user-select:none}
+    .chart-wrap{flex:1 1 auto;min-height:340px;height:clamp(340px,58vh,620px);overflow:hidden;border:1px solid #293b4a;border-radius:13px;background:#121d27;touch-action:manipulation}canvas{display:block;width:100%;height:100%;touch-action:manipulation;cursor:crosshair}
+    .scope-meta{color:var(--muted);font-size:.84rem;font-variant-numeric:tabular-nums}.cursor-value{display:flex;align-items:center;height:40px;margin:8px 2px 0;color:#b4ffcf;font-size:1rem;font-weight:750;font-variant-numeric:tabular-nums}
+    .cursor-controls{display:flex;align-items:center;gap:10px}.cursor-controls .button:first-child{flex:1.2 1 200px}.cursor-controls .repeat{flex:1 1 145px}
+    .readings{display:grid;gap:0;margin:0}.reading{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}.reading:last-child{padding-bottom:2px;border-bottom:0}.reading .label{color:var(--muted)}.reading .value{margin:0;font-size:clamp(1.05rem,1.4vw,1.35rem);font-weight:750;font-variant-numeric:tabular-nums;white-space:nowrap}
+    .action-buttons{display:flex;gap:10px}.action-buttons .button{flex:1 1 0}.notice{display:flex;align-items:center;width:100%;height:52px;margin:10px 0 0;padding:6px 10px;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:#121d27;color:var(--muted);font-size:.82rem;line-height:1.25;overflow-wrap:anywhere}.notice.error{border-color:#834650;color:#ff9b91}.notice.success{border-color:#328257;color:var(--green)}
+    @media(max-width:1080px){main{grid-template-columns:minmax(0,1fr) minmax(220px,.55fr);grid-template-rows:auto auto auto auto;grid-template-areas:"scope scope" "cursor cursor" "settings state" "settings actions";min-height:0}#settings{grid-row:span 2}.chart-wrap{height:clamp(280px,45vh,460px)}}
+    @media(max-width:700px){main{display:flex;flex-direction:column;width:min(calc(100% - 20px),600px);min-height:0;margin:10px auto;gap:10px}.panel{padding:15px;border-radius:15px}.chart-wrap{min-height:230px;height:42vh}.cursor-controls{flex-wrap:wrap}.cursor-controls .button{flex:1 1 42%}.cursor-controls .button:first-child{flex:1 1 100%}#settings{gap:16px}#settings .hint{margin-top:0}}
+    @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition-duration:.01ms!important}}
   </style>
 </head>
 <body>
-<main>
-  <h1>Voltmètre Gup</h1>
-  <p class="subtitle">Mesures et commandes de l’appareil</p>
-  <section class="panel">
-    <div class="top"><strong>État de l’appareil</strong><span id="mode" class="badge">Connexion…</span></div>
-    <div class="readings">
-      <div class="reading"><span class="label">Tension</span><span id="voltage" class="value">— V</span></div>
-      <div class="reading"><span class="label">Courant</span><span id="current" class="value">— mA</span></div>
+<main class="layout" aria-label="Voltmètre Gup">
+  <section id="settings" class="panel" aria-labelledby="settings-title">
+    <div class="panel-heading"><div><h1 id="settings-title">Réglages</h1><p class="eyebrow">Avant l’enregistrement</p></div></div>
+    <div class="setting-group">
+      <button class="button" id="scale-toggle" type="button" aria-pressed="false">Échelle Y : fixe</button>
+      <div id="fixed-bounds" class="setting-group">
+        <div class="setting-group"><label class="setting-label" for="ymin"><span>Vmin</span><output id="ymin-value" for="ymin">0,0 V</output></label><input id="ymin" type="range" min="0" max="31.9" step="0.1" value="0"></div>
+        <div class="setting-group"><label class="setting-label" for="ymax"><span>Vmax</span><output id="ymax-value" for="ymax">32,0 V</output></label><input id="ymax" type="range" min="0.1" max="32" step="0.1" value="32"></div>
+      </div>
     </div>
+    <fieldset id="sample-rates"><legend>Fréquence d’échantillonnage</legend>
+      <label><input type="radio" name="sample-rate" value="1"> 1 Hz</label>
+      <label><input type="radio" name="sample-rate" value="2"> 2 Hz</label>
+      <label><input type="radio" name="sample-rate" value="5"> 5 Hz</label>
+      <label><input type="radio" name="sample-rate" value="10" checked> 10 Hz</label>
+    </fieldset>
+    <p class="hint">Les réglages sont modifiables en attente et appliqués au prochain enregistrement.</p>
   </section>
-  <section class="panel">
-    <div class="top"><strong>Scope — tension en fonction du temps</strong><span id="count" class="label">0 point</span></div>
+  <section id="scope" class="panel" aria-labelledby="scope-title">
+    <div class="panel-heading"><div><h2 id="scope-title">Scope</h2><p class="eyebrow">Tension en fonction du temps</p></div><span id="count" class="scope-meta">0 point</span></div>
     <div class="chart-wrap"><canvas id="plot" aria-label="Tracé de la tension en fonction du temps"></canvas></div>
-    <div id="cursor-value" class="cursor-value"></div>
-    <p class="hint">En mode curseur, touchez le tracé pour sélectionner un point.</p>
+    <div id="cursor-value" class="cursor-value" aria-live="polite"></div>
   </section>
-  <section class="panel">
-    <div class="controls">
-      <button type="button" id="start" class="primary" onclick="sendCommand('record_start')">Démarrer l’enregistrement</button>
-      <button type="button" id="stop" class="danger" onclick="sendCommand('record_stop')">Arrêter l’enregistrement</button>
-      <button type="button" id="enter" onclick="sendCommand('cursor_enter')">Mode curseur</button>
-      <button type="button" id="exit" onclick="sendCommand('cursor_exit')">Quitter le curseur</button>
-      <button type="button" id="previous" onclick="sendCommand('cursor_step',{delta:-1})">◀ Précédent</button>
-      <button type="button" id="next" onclick="sendCommand('cursor_step',{delta:1})">Suivant ▶</button>
-      <button type="button" id="reset" class="danger" onclick="resetTrace()">Effacer le tracé</button>
+  <section id="cursor-controls" class="panel" aria-label="Commandes du curseur">
+    <button type="button" id="cursor-toggle" class="button cursor-enter">Mode curseur</button>
+    <button type="button" id="previous" class="button repeat" aria-label="Point précédent">◀ Précédent</button>
+    <button type="button" id="next" class="button repeat" aria-label="Point suivant">Suivant ▶</button>
+  </section>
+  <section id="state" class="panel" aria-labelledby="measurements-title">
+    <div class="panel-heading"><h2 id="measurements-title">Mesures</h2><span id="mode" class="badge">Connexion…</span></div>
+    <dl class="readings">
+      <div class="reading"><dt class="label">Tension</dt><dd id="voltage" class="value">— V</dd></div>
+      <div class="reading"><dt class="label">Courant</dt><dd id="current" class="value">— mA</dd></div>
+      <div class="reading"><dt class="label">Puissance</dt><dd id="power" class="value">— mW</dd></div>
+    </dl>
+  </section>
+  <section id="actions" class="panel" aria-label="Commandes d’enregistrement">
+    <div class="action-buttons">
+      <button type="button" id="record-toggle" class="button primary">Démarrer</button>
+      <button type="button" id="reset" class="button danger">Effacer</button>
     </div>
-    <p id="error" class="error" role="status"></p>
+    <div id="error" class="notice" role="status" aria-live="polite"></div>
   </section>
 </main>
 <script>
 const $=id=>document.getElementById(id), canvas=$('plot'), ctx=canvas.getContext('2d');
-let state=null, points=[], chart=null, busy=false, commandMessage='';
+let state=null, points=[], chart=null, busy=false, commandMessage='', settingsEditing=false;
 const labels={wait:'ATTENTE',record:'ENREGISTREMENT',cursor:'CURSEUR'};
-function showMessage(message,success=false){const el=$('error');el.textContent=message||'';el.className=success?'success':'error';}
-async function sendCommand(action,extra={}){
+function showMessage(message,success=false){const el=$('error');el.textContent=message||'';el.className='notice '+(success?'success':'error');}
+async function sendCommand(action,extra={},refreshState=true){
   commandMessage='';showMessage('Envoi de la commande…',true);
   const query=new URLSearchParams();query.set('action',action);
   Object.keys(extra).forEach(key=>query.set(key,extra[key]));
   try{const response=await fetch('/api/command?'+query.toString(),{method:'POST',cache:'no-store'});
     if(!response.ok){const result=await response.json();throw new Error(result.error||('Commande refusée ('+response.status+')'));}
     commandMessage='Commande acceptée';showMessage(commandMessage,true);
-    await refresh();
+    if(refreshState)await refresh();
   }catch(error){commandMessage=error.message||'Appareil inaccessible';showMessage(commandMessage);}
 }
 async function resetTrace(){if(confirm('Effacer tous les points enregistrés ?'))await sendCommand('reset');}
+function maxSensorVoltage(){const value=Number(state&&state.max_sensor_voltage);return Number.isFinite(value)&&value>0?value:32;}
+function setRangeControls(minValue,maxValue){
+  const minInput=$('ymin'),maxInput=$('ymax');
+  minInput.max=(maxValue-0.1).toFixed(1);maxInput.min=(minValue+0.1).toFixed(1);
+  minInput.value=Number(minValue).toFixed(1);maxInput.value=Number(maxValue).toFixed(1);
+  $('ymin-value').value=Number(minValue).toFixed(1)+' V';$('ymax-value').value=Number(maxValue).toFixed(1)+' V';
+}
+function syncRangeControls(changed){
+  let minValue=Number($('ymin').value),maxValue=Number($('ymax').value);
+  if(changed==='min'&&minValue>=maxValue)minValue=Math.max(0,Math.round((maxValue-0.1)*10)/10);
+  if(changed==='max'&&maxValue<=minValue)maxValue=Math.min(maxSensorVoltage(),Math.round((minValue+0.1)*10)/10);
+  setRangeControls(minValue,maxValue);return {minValue,maxValue};
+}
+async function saveYAxisRange(){
+  const range=syncRangeControls();
+  await sendCommand('set_y_range',{ymin:range.minValue.toFixed(1),ymax:range.maxValue.toFixed(1)});
+  settingsEditing=false;
+}
+async function toggleScaleMode(){
+  if(!state||state.mode!=='wait')return;
+  settingsEditing=true;
+  await sendCommand('set_scale_mode',{mode:state.y_scale_mode==='auto'?'fixed':'auto'});
+  settingsEditing=false;
+}
 async function refresh(){
   if(busy)return;busy=true;
   try{const response=await fetch('/api/state',{cache:'no-store'});if(!response.ok)throw new Error('Lecture impossible');
@@ -173,17 +225,35 @@ function render(){
   if(!state)return;
   $('mode').textContent=labels[state.mode]||state.mode;
   $('mode').className='badge '+(state.mode==='record'?'record':state.mode==='cursor'?'cursor':'');
-  $('voltage').textContent=Number(state.voltage).toFixed(2)+' V';
-  $('current').textContent=Number(state.current_mA).toFixed(1)+' mA';
+  const voltage=state.voltage===null?NaN:Number(state.voltage);
+  const current=state.current_mA===null?NaN:Number(state.current_mA);
+  $('voltage').textContent=Number.isFinite(voltage)?voltage.toFixed(2)+' V':'— V';
+  $('current').textContent=Number.isFinite(current)?current.toFixed(1)+' mA':'— mA';
+  $('power').textContent=Number.isFinite(voltage)&&Number.isFinite(current)?(voltage*current).toFixed(1)+' mW':'— mW';
   $('count').textContent=points.length+' point'+(points.length>1?'s':'');
   const mode=state.mode,hasPoints=points.length>0;
-  $('start').hidden=mode!=='wait';$('stop').hidden=mode!=='record';
-  $('enter').hidden=mode==='cursor';$('enter').disabled=!hasPoints;
-  $('exit').hidden=mode!=='cursor';$('previous').hidden=mode!=='cursor';$('next').hidden=mode!=='cursor';
+  const recording=mode==='record',inCursor=mode==='cursor';
+  $('record-toggle').textContent=recording?'Arrêter':'Démarrer';
+  $('record-toggle').className='button '+(recording?'danger':'primary');
+  $('record-toggle').disabled=inCursor;
+  $('cursor-toggle').textContent=inCursor?'Quitter le curseur':'Mode curseur';
+  $('cursor-toggle').className='button '+(inCursor?'cursor-exit':'cursor-enter');
+  $('cursor-toggle').disabled=recording||(!inCursor&&!hasPoints);
+  $('previous').disabled=!inCursor||Number(state.cursor_index)<=0;
+  $('next').disabled=!inCursor||Number(state.cursor_index)>=points.length-1;
   $('reset').disabled=mode==='record'||!hasPoints;
   const index=state.cursor_index;
-  $('cursor-value').textContent=mode==='cursor'&&index!==null&&points[index]?
-    'Point '+(index+1)+' — '+Number(points[index][0]).toFixed(2)+' s, '+Number(points[index][1]).toFixed(2)+' V':'';
+  $('cursor-value').textContent=mode==='cursor'&&index!==null&&points[index]?'Indice du point : '+(index+1):'';
+  const locked=mode!=='wait';
+  $('scale-toggle').disabled=locked;
+  $('scale-toggle').textContent='Échelle Y : '+(state.y_scale_mode==='auto'?'automatique':'fixe');
+  $('fixed-bounds').hidden=state.y_scale_mode==='auto';
+  $('ymin').disabled=locked||state.y_scale_mode==='auto';$('ymax').disabled=locked||state.y_scale_mode==='auto';
+  document.querySelectorAll('input[name="sample-rate"]').forEach(input=>{
+    input.disabled=locked;
+    if(!settingsEditing)input.checked=Number(input.value)===Number(state.sample_rate_hz);
+  });
+  if(!settingsEditing)setRangeControls(Number(state.fixed_y_min),Number(state.fixed_y_max));
   drawChart();
 }
 function getChart(){
@@ -194,20 +264,33 @@ function getChart(){
   }
   ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,width,height);
   const area={left:48,right:width-14,top:14,bottom:height-32};
-  let xs=points.map(p=>Number(p[0])),ys=points.map(p=>Number(p[1]));
-  let xmin=xs.length?Math.min(...xs):0,xmax=xs.length?Math.max(...xs):1;
-  let ymin=ys.length?Math.min(...ys):0,ymax=ys.length?Math.max(...ys):1;
+  let xs=points.map(p=>Number(p[0]));
+  let xmin=xs.length?Math.min(...xs):0,xmax=xs.length?Math.max(xmin+1,Math.max(...xs)):1;
+  let ymin=Number(state.y_min),ymax=Number(state.y_max);
+  if(!Number.isFinite(ymin)||!Number.isFinite(ymax)||ymax<=ymin){ymin=0;ymax=32;}
   if(xmax===xmin){xmin-=.5;xmax+=.5;}if(ymax===ymin){ymin-=Math.max(.05,Math.abs(ymin)*.03);ymax+=Math.max(.05,Math.abs(ymax)*.03);}
   const xmap=x=>area.left+(x-xmin)/(xmax-xmin)*(area.right-area.left);
   const ymap=y=>area.bottom-(y-ymin)/(ymax-ymin)*(area.bottom-area.top);
   ctx.strokeStyle='#344656';ctx.lineWidth=1;ctx.fillStyle='#a8bac8';ctx.font='12px system-ui';
-  for(let i=0;i<5;i++){const y=area.top+i*(area.bottom-area.top)/4;ctx.beginPath();ctx.moveTo(area.left,y);ctx.lineTo(area.right,y);ctx.stroke();ctx.fillText((ymax-i*(ymax-ymin)/4).toFixed(2),2,y+4);}
+  for(let i=0;i<5;i++){const y=area.top+i*(area.bottom-area.top)/4;ctx.beginPath();ctx.moveTo(area.left,y);ctx.lineTo(area.right,y);ctx.stroke();ctx.fillText((ymax-i*(ymax-ymin)/4).toFixed(2)+' V',2,y+4);}
   ctx.beginPath();ctx.moveTo(area.left,area.top);ctx.lineTo(area.left,area.bottom);ctx.lineTo(area.right,area.bottom);ctx.stroke();
   ctx.fillText(xmin.toFixed(2)+' s',area.left,area.bottom+20);const xmaxText=xmax.toFixed(2)+' s';ctx.fillText(xmaxText,Math.max(area.left,area.right-ctx.measureText(xmaxText).width),area.bottom+20);
   if(points.length){
     ctx.strokeStyle='#68b9ff';ctx.lineWidth=2;ctx.beginPath();
     points.forEach((point,i)=>{const x=xmap(Number(point[0])),y=ymap(Number(point[1]));if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();
     points.forEach((point,i)=>{ctx.fillStyle=state.mode==='cursor'&&i===state.cursor_index?'#71e0a1':'#68b9ff';ctx.beginPath();ctx.arc(xmap(Number(point[0])),ymap(Number(point[1])),state.mode==='cursor'&&i===state.cursor_index?5:2,0,Math.PI*2);ctx.fill();});
+    if(state.mode==='cursor'&&points[state.cursor_index]){
+      const selected=points[state.cursor_index],pointX=xmap(Number(selected[0])),pointY=ymap(Number(selected[1]));
+      const tipWidth=112,tipHeight=46;
+      let tipX=pointX+12;if(tipX+tipWidth>area.right)tipX=pointX-tipWidth-12;
+      tipX=Math.max(area.left+3,Math.min(area.right-tipWidth-3,tipX));
+      const tipY=Math.max(area.top+3,Math.min(area.bottom-tipHeight-3,pointY-tipHeight/2));
+      ctx.save();ctx.fillStyle='rgba(16,25,35,.96)';ctx.strokeStyle='#71e0a1';ctx.lineWidth=1;
+      ctx.fillRect(tipX,tipY,tipWidth,tipHeight);ctx.strokeRect(tipX,tipY,tipWidth,tipHeight);
+      ctx.fillStyle='#b4ffcf';ctx.font='12px system-ui';ctx.textAlign='left';ctx.textBaseline='top';
+      ctx.fillText('t: '+Number(selected[0]).toFixed(2)+' s',tipX+8,tipY+7);
+      ctx.fillText('y: '+Number(selected[1]).toFixed(2)+' V',tipX+8,tipY+25);ctx.restore();
+    }
     chart={area,xmap,ymap};
   }else{
     chart=null;ctx.fillStyle='#a8bac8';ctx.textAlign='center';ctx.fillText('Aucune mesure enregistrée',width/2,(area.top+area.bottom)/2);ctx.textAlign='start';
@@ -221,7 +304,40 @@ canvas.addEventListener('pointerup',event=>{
   points.forEach((point,i)=>{const dx=chart.xmap(Number(point[0]))-x,dy=chart.ymap(Number(point[1]))-y,d=dx*dx+dy*dy;if(d<bestDistance){bestDistance=d;best=i;}});
   sendCommand('cursor_set',{index:best});
 });
+function bindRepeatButton(id,delta){
+  const button=$(id);let holdTimer=null,repeatTimer=null,pressed=false,longPress=false;
+  const stopRepeating=()=>{pressed=false;if(holdTimer!==null)clearTimeout(holdTimer);if(repeatTimer!==null)clearTimeout(repeatTimer);holdTimer=null;repeatTimer=null;};
+  const repeatStep=async()=>{
+    if(!pressed)return;
+    await sendCommand('cursor_step',{delta},false);
+    if(pressed)repeatTimer=setTimeout(repeatStep,130);
+  };
+  button.addEventListener('pointerdown',event=>{
+    if(event.button!==0)return;
+    pressed=true;longPress=false;
+    if(button.setPointerCapture)button.setPointerCapture(event.pointerId);
+    holdTimer=setTimeout(()=>{holdTimer=null;longPress=true;repeatStep();},380);
+  });
+  button.addEventListener('pointerup',stopRepeating);
+  button.addEventListener('pointercancel',()=>{stopRepeating();longPress=false;});
+  button.addEventListener('click',event=>{
+    if(longPress&&event.detail>0){event.preventDefault();longPress=false;return;}
+    longPress=false;sendCommand('cursor_step',{delta});
+  });
+  button.addEventListener('contextmenu',event=>event.preventDefault());
+}
+bindRepeatButton('previous',-1);bindRepeatButton('next',1);
 window.addEventListener('resize',()=>{if(state)drawChart();});
+$('ymin').addEventListener('input',()=>{settingsEditing=true;syncRangeControls('min');});
+$('ymax').addEventListener('input',()=>{settingsEditing=true;syncRangeControls('max');});
+$('ymin').addEventListener('change',saveYAxisRange);$('ymax').addEventListener('change',saveYAxisRange);
+$('scale-toggle').addEventListener('click',toggleScaleMode);
+$('record-toggle').addEventListener('click',()=>sendCommand(state&&state.mode==='record'?'record_stop':'record_start'));
+$('cursor-toggle').addEventListener('click',()=>sendCommand(state&&state.mode==='cursor'?'cursor_exit':'cursor_enter'));
+$('reset').addEventListener('click',resetTrace);
+document.querySelectorAll('input[name="sample-rate"]').forEach(input=>input.addEventListener('change',async()=>{
+  settingsEditing=true;await sendCommand('set_sampling_rate',{hz:input.value});settingsEditing=false;
+}));
 refresh();setInterval(refresh,500);
 </script>
 </body>
@@ -279,6 +395,53 @@ void refreshScope()
     }
 }
 
+void updateAutoYAxisFromTrace()
+{
+    if (MonAxe.NbVal1 <= 0)
+    {
+        MonAxe.DefineY1MinMax(0.0f, ValMaxVoltmetre);
+        return;
+    }
+
+    float yMin = ValMaxVoltmetre;
+    float yMax = 0.0f;
+    for (int i = 0; i < MonAxe.NbVal1; ++i)
+    {
+        const float value = constrain(float(MonAxe.Line1[i][1]) * pow(10.0f, MonAxe.ExposantY1),
+                                      0.0f, ValMaxVoltmetre);
+        yMin = min(yMin, value);
+        yMax = max(yMax, value);
+    }
+
+    if (yMax <= yMin)
+    {
+        if (yMin >= ValMaxVoltmetre)
+        {
+            yMin = ValMaxVoltmetre - 0.1f;
+            yMax = ValMaxVoltmetre;
+        }
+        else
+        {
+            yMin = max(0.0f, yMin - 0.1f);
+            yMax = min(ValMaxVoltmetre, yMax + 0.1f);
+        }
+    }
+    MonAxe.DefineY1MinMax(yMin, yMax);
+}
+
+void applyYAxisSettings()
+{
+    MonAxe.FlagautoScaleY = 0;
+    if (autoScaleYEnabled)
+    {
+        updateAutoYAxisFromTrace();
+    }
+    else
+    {
+        MonAxe.DefineY1MinMax(fixedYMin, fixedYMax);
+    }
+}
+
 void clearTrace()
 {
     if (runtimeMode == RuntimeMode::Cursor && cursorIndex >= 0 && cursorIndex < MonAxe.NbVal1)
@@ -291,6 +454,7 @@ void clearTrace()
     MonAxe.NbVal1 = 0;
     indiceLecture = 0;
     Flag_efface_record_qd_enreg = false;
+    applyYAxisSettings();
     refreshScope();
     timer_measure.Init(200);
     setStatusLine("Wait for Press");
@@ -307,15 +471,27 @@ bool startRecording()
     {
         MonAxe.NbVal1 = 0;
         indiceLecture = 0;
+        applyYAxisSettings();
         refreshScope();
         Flag_efface_record_qd_enreg = false;
     }
 
+    applyYAxisSettings();
+    recordStartMillis = millis();
+    busvoltage = Sensor_ina219.getBusVoltage_V();
+    current_mA = Sensor_ina219.getCurrent_mA();
+    MonAxe.AddPlot1(0.0f, busvoltage);
+    if (autoScaleYEnabled)
+    {
+        applyYAxisSettings();
+    }
+    refreshScope();
     runtimeMode = RuntimeMode::Record;
     mylcd.fillRectangle(0, LargScreen - 16, HautScreen, LargScreen, COLOR_BLACK);
     setStatusLine("Record");
     Serial.println("Mode RECORD");
-    timer_measure.Init(100);
+    timer_measure.Init(1000 / samplingRateHz);
+    timer_measure.Reset();
     mylcd.setBackgroundColor(COLOR_BLACK);
     led_record.Reset();
     return true;
@@ -413,6 +589,13 @@ void sendState()
     json = "{\"mode\":\"" + modeName() + "\",\"voltage\":" + jsonNumber(busvoltage, 3) +
            ",\"current_mA\":" + jsonNumber(current_mA, 2) + ",\"cursor_index\":";
     json += runtimeMode == RuntimeMode::Cursor ? String(cursorIndex) : String("null");
+    json += ",\"y_min\":" + jsonNumber(MonAxe.GetY1Min(), 2);
+    json += ",\"y_max\":" + jsonNumber(MonAxe.GetY1Max(), 2);
+    json += ",\"fixed_y_min\":" + jsonNumber(fixedYMin, 1);
+    json += ",\"fixed_y_max\":" + jsonNumber(fixedYMax, 1);
+    json += String(",\"y_scale_mode\":\"") + (autoScaleYEnabled ? "auto" : "fixed") + "\"";
+    json += ",\"sample_rate_hz\":" + String(samplingRateHz);
+    json += ",\"max_sensor_voltage\":" + jsonNumber(ValMaxVoltmetre, 1);
     json += ",\"points\":[";
     for (int i = 0; i < MonAxe.NbVal1; ++i)
     {
@@ -484,6 +667,73 @@ void handleWebCommand()
             return;
         }
         accepted = setCursor(cursorIndex + delta);
+    }
+    else if (action == "set_scale_mode")
+    {
+        if (runtimeMode != RuntimeMode::Wait)
+        {
+            sendCommandError(409, "réglage disponible en attente uniquement");
+            return;
+        }
+        const String requestedMode = wifiManager.server.arg("mode");
+        if (requestedMode != "fixed" && requestedMode != "auto")
+        {
+            sendCommandError(400, "mode d’échelle invalide");
+            return;
+        }
+        autoScaleYEnabled = requestedMode == "auto";
+        applyYAxisSettings();
+        refreshScope();
+        accepted = true;
+    }
+    else if (action == "set_y_range")
+    {
+        if (runtimeMode != RuntimeMode::Wait || autoScaleYEnabled)
+        {
+            sendCommandError(409, "échelle fixe réglable en attente uniquement");
+            return;
+        }
+        if (!wifiManager.server.hasArg("ymin") || !wifiManager.server.hasArg("ymax"))
+        {
+            sendCommandError(400, "Vmin et Vmax sont requis");
+            return;
+        }
+        const float requestedMin = wifiManager.server.arg("ymin").toFloat();
+        const float requestedMax = wifiManager.server.arg("ymax").toFloat();
+        if (!isfinite(requestedMin) || !isfinite(requestedMax) || requestedMin < 0.0f ||
+            requestedMax > ValMaxVoltmetre || requestedMin >= requestedMax)
+        {
+            sendCommandError(400, "il faut 0 ≤ Vmin < Vmax ≤ 32 V");
+            return;
+        }
+        const float roundedMin = roundf(requestedMin * 10.0f) / 10.0f;
+        const float roundedMax = roundf(requestedMax * 10.0f) / 10.0f;
+        if (roundedMin >= roundedMax)
+        {
+            sendCommandError(400, "Vmin doit rester inférieur à Vmax");
+            return;
+        }
+        fixedYMin = roundedMin;
+        fixedYMax = roundedMax;
+        applyYAxisSettings();
+        refreshScope();
+        accepted = true;
+    }
+    else if (action == "set_sampling_rate")
+    {
+        if (runtimeMode != RuntimeMode::Wait)
+        {
+            sendCommandError(409, "fréquence réglable en attente uniquement");
+            return;
+        }
+        const int requestedRate = wifiManager.server.arg("hz").toInt();
+        if (requestedRate != 1 && requestedRate != 2 && requestedRate != 5 && requestedRate != 10)
+        {
+            sendCommandError(400, "fréquence invalide");
+            return;
+        }
+        samplingRateHz = requestedRate;
+        accepted = true;
     }
     else if (action == "reset")
     {
@@ -727,10 +977,14 @@ void loop()
         {
             timer_measure.Reset();
             indiceLecture++;
-            const float currentTime = millis() / 1000.0f;
+            const float currentTime = float(millis() - recordStartMillis) / 1000.0f;
             busvoltage = Sensor_ina219.getBusVoltage_V();
             current_mA = Sensor_ina219.getCurrent_mA();
             MonAxe.AddPlot1(currentTime, busvoltage);
+            if (autoScaleYEnabled)
+            {
+                applyYAxisSettings();
+            }
 
             if (MonAxe.NbVal1 > 1)
             {
