@@ -95,6 +95,14 @@ enum class RuntimeMode
     Cursor
 };
 
+enum class BootMode
+{
+    Wifi,
+    StandaloneAccessPoint,
+    StandaloneOffline,
+    SetupWifi
+};
+
 RuntimeMode runtimeMode = RuntimeMode::Wait;
 int cursorIndex = -1;
 uint64_t cursorSequence = 0;
@@ -108,6 +116,9 @@ float fixedYMin = 0.0f;
 float fixedYMax = 32.0f;
 uint32_t samplingIntervalMs = 100;
 bool networkAvailable = false;
+bool otaAvailable = false;
+bool webServerAvailable = false;
+bool standaloneApMode = false;
 bool ntpClockValid = false;
 bool captureClockValid = false;
 int64_t captureClockAnchorEpochMs = 0;
@@ -125,6 +136,152 @@ constexpr uint32_t AllowedSamplingIntervalsMs[] = {100, 200, 500, 1000, 2000, 50
 GupWiFi wifiManager;
 Gup_web_time networkClock;
 constexpr char OtaHostname[] = "gup-voltmetre";
+constexpr char StandaloneApSsid[] = "Gup-Voltmetre";
+constexpr char StandaloneApPassword[] = "GupConfig";
+
+void drawMenuOutline(int left, int top, int right, int bottom, uint16_t color)
+{
+    mylcd.drawLine(left, top, right, top, color);
+    mylcd.drawLine(left, bottom, right, bottom, color);
+    mylcd.drawLine(left, top, left, bottom, color);
+    mylcd.drawLine(right, top, right, bottom, color);
+}
+
+void drawMenuOptionOutline(size_t optionIndex, uint16_t color)
+{
+    constexpr int rowLeft = 10;
+    constexpr int rowRight = HautScreen - 10;
+    constexpr int rowHeight = 32;
+    constexpr int firstRowY = 28;
+    constexpr int rowGap = 7;
+    const int top = firstRowY + static_cast<int>(optionIndex) * (rowHeight + rowGap);
+    drawMenuOutline(rowLeft, top, rowRight, top + rowHeight, color);
+}
+
+void drawMenuFrame(const char *title, const char *const options[], size_t optionCount, size_t selectedOption)
+{
+    mylcd.fillRectangle(0, 0, HautScreen, LargScreen, COLOR_BLACK);
+    mylcd.setBackgroundColor(COLOR_BLACK);
+    mylcd.setFont(Terminal6x8);
+    const String heading(title);
+    const int headingWidth = heading.length() * 6;
+    mylcd.drawText(max(0, (HautScreen - headingWidth) / 2), 8, heading, COLOR_LIGHTCYAN);
+
+    constexpr int rowHeight = 32;
+    constexpr int firstRowY = 28;
+    constexpr int rowGap = 7;
+    for (size_t i = 0; i < optionCount; ++i)
+    {
+        const int top = firstRowY + static_cast<int>(i) * (rowHeight + rowGap);
+        const String label(options[i]);
+        const int textWidth = label.length() * 11;
+        mylcd.setBackgroundColor(COLOR_BLACK);
+        mylcd.setFont(Terminal11x16);
+        mylcd.drawText(max(0, (HautScreen - textWidth) / 2), top + 8, label, COLOR_WHITE);
+    }
+
+    drawMenuOptionOutline(selectedOption, COLOR_GREENYELLOW);
+
+    constexpr int footerTop = 148;
+    constexpr int footerBottom = 170;
+    constexpr int leftButtonLeft = 10;
+    constexpr int leftButtonRight = 94;
+    constexpr int rightButtonLeft = 126;
+    constexpr int rightButtonRight = HautScreen - 10;
+    drawMenuOutline(leftButtonLeft, footerTop, leftButtonRight, footerBottom, COLOR_WHITE);
+    drawMenuOutline(rightButtonLeft, footerTop, rightButtonRight, footerBottom, COLOR_WHITE);
+
+    mylcd.setBackgroundColor(COLOR_BLACK);
+    mylcd.setFont(Terminal6x8);
+    const String nextLabel = "Suivant";
+    const String chooseLabel = "Choisir";
+    const int leftLabelX = leftButtonLeft + ((leftButtonRight - leftButtonLeft) - nextLabel.length() * 6) / 2;
+    const int rightLabelX = rightButtonLeft + ((rightButtonRight - rightButtonLeft) - chooseLabel.length() * 6) / 2;
+    mylcd.drawText(leftLabelX, footerTop + 7, nextLabel, COLOR_WHITE);
+    mylcd.drawText(rightLabelX, footerTop + 7, chooseLabel, COLOR_WHITE);
+    mylcd.setFont(Terminal6x8);
+}
+
+void discardBootButtonEvents()
+{
+    while (digitalRead(PinBoutonSS) == LOW || digitalRead(PinBoutonMoins) == LOW)
+    {
+        BoutonStartStop.Surveille();
+        BoutonMoins.Surveille();
+        BoutonStartStop.EventBouton();
+        BoutonMoins.EventBouton();
+        delay(10);
+    }
+
+    delay(60);
+    BoutonStartStop.Surveille();
+    BoutonMoins.Surveille();
+    BoutonStartStop.EventBouton();
+    BoutonMoins.EventBouton();
+}
+
+size_t selectMenuOption(const char *title, const char *const options[], size_t optionCount, size_t initialOption)
+{
+    size_t selectedOption = initialOption % optionCount;
+    BoutonStartStop.FlagLongPressRafale = false;
+    BoutonMoins.FlagLongPressRafale = false;
+    drawMenuFrame(title, options, optionCount, selectedOption);
+    discardBootButtonEvents();
+
+    while (true)
+    {
+        BoutonStartStop.Surveille();
+        BoutonMoins.Surveille();
+        const bool validate = BoutonStartStop.EventBouton();
+        const bool advance = BoutonMoins.EventBouton();
+
+        if (validate)
+        {
+            return selectedOption;
+        }
+        if (advance)
+        {
+            const size_t previousOption = selectedOption;
+            selectedOption = (selectedOption + 1) % optionCount;
+            drawMenuOptionOutline(previousOption, COLOR_BLACK);
+            drawMenuOptionOutline(selectedOption, COLOR_GREENYELLOW);
+        }
+        delay(10);
+    }
+}
+
+BootMode chooseBootMode()
+{
+    static const char *const mainOptions[] = {"Wifi Mode", "Stand-alone", "Setup wifi"};
+    static const char *const standaloneOptions[] = {"Access point", "No Access point", "Retour"};
+    size_t mainSelection = 0;
+
+    while (true)
+    {
+        mainSelection = selectMenuOption("MODE DE DEMARRAGE", mainOptions,
+                                         sizeof(mainOptions) / sizeof(mainOptions[0]), mainSelection);
+        if (mainSelection == 0)
+        {
+            return BootMode::Wifi;
+        }
+        if (mainSelection == 2)
+        {
+            return BootMode::SetupWifi;
+        }
+
+        const size_t standaloneSelection = selectMenuOption("STAND-ALONE", standaloneOptions,
+                                                            sizeof(standaloneOptions) / sizeof(standaloneOptions[0]), 0);
+        if (standaloneSelection == 0)
+        {
+            return BootMode::StandaloneAccessPoint;
+        }
+        if (standaloneSelection == 1)
+        {
+            return BootMode::StandaloneOffline;
+        }
+        mainSelection = 1;
+    }
+}
 
 const char WebScopePage[] PROGMEM = R"rawliteral(
 <!doctype html>
@@ -600,12 +757,41 @@ String traceIdToString()
 
 void setStatusLine(const char *status)
 {
+    if (standaloneApMode)
+    {
+        return;
+    }
     mylcd.setFont(Terminal6x8);
     mylcd.drawText(0, LargScreen - 8, String(status) + "                ", COLOR_GREENYELLOW);
 }
 
+void drawStandaloneAccessScreen()
+{
+    mylcd.fillRectangle(0, 0, HautScreen, LargScreen, COLOR_BLACK);
+    mylcd.setBackgroundColor(COLOR_BLACK);
+    mylcd.setFont(Terminal11x16);
+    mylcd.drawText(44, 10, "ACCESS POINT", COLOR_LIGHTCYAN);
+    mylcd.setFont(Terminal6x8);
+    mylcd.drawText(18, 39, "Reseau", COLOR_WHITE);
+    mylcd.setFont(Terminal11x16);
+    mylcd.drawText(18, 50, StandaloneApSsid, COLOR_GREENYELLOW);
+    mylcd.setFont(Terminal6x8);
+    mylcd.drawText(18, 79, "Code", COLOR_WHITE);
+    mylcd.setFont(Terminal11x16);
+    mylcd.drawText(18, 90, StandaloneApPassword, COLOR_GREENYELLOW);
+    mylcd.setFont(Terminal6x8);
+    mylcd.drawText(18, 122, "Connectez-vous puis ouvrez :", COLOR_WHITE);
+    mylcd.drawText(51, 143, String("http://") + WiFi.softAPIP().toString(), COLOR_LIGHTCYAN);
+    mylcd.setFont(Terminal6x8);
+}
+
 void drawWebAccessInfo()
 {
+    if (standaloneApMode)
+    {
+        drawStandaloneAccessScreen();
+        return;
+    }
     const int y = LargScreen - 16;
     mylcd.fillRectangle(0, y, HautScreen, LargScreen, COLOR_BLACK);
     mylcd.setBackgroundColor(COLOR_BLACK);
@@ -616,7 +802,7 @@ void drawWebAccessInfo()
 
 void drawWaitMeasurement(bool force = false)
 {
-    if (webAddressVisible)
+    if (standaloneApMode || webAddressVisible)
     {
         return;
     }
@@ -644,6 +830,10 @@ void drawWaitMeasurement(bool force = false)
 
 void refreshScope()
 {
+    if (standaloneApMode)
+    {
+        return;
+    }
     if (MonAxe.NbVal1 > 0)
     {
         MonAxe.RefreshAllLines();
@@ -813,7 +1003,10 @@ bool startRecording()
     }
     refreshScope();
     runtimeMode = RuntimeMode::Record;
-    mylcd.fillRectangle(0, LargScreen - 16, HautScreen, LargScreen, COLOR_BLACK);
+    if (!standaloneApMode)
+    {
+        mylcd.fillRectangle(0, LargScreen - 16, HautScreen, LargScreen, COLOR_BLACK);
+    }
     waitDisplayInitialized = false;
     setStatusLine("Record");
     Serial.println("Mode RECORD");
@@ -1161,8 +1354,9 @@ void startWebServer()
     wifiManager.server.onNotFound([]()
                                   { wifiManager.server.send(404, "application/json", "{\"error\":\"not found\"}"); });
     wifiManager.server.begin();
-    Serial.printf("Web scope ready: http://%s/ (or http://%s.local/)\n",
-                  WiFi.localIP().toString().c_str(), OtaHostname);
+    webServerAvailable = true;
+    const String address = standaloneApMode ? WiFi.softAPIP().toString() : WiFi.localIP().toString();
+    Serial.printf("Web scope ready: http://%s/\n", address.c_str());
 }
 
 void drawWifiStatus(const String &status)
@@ -1187,19 +1381,12 @@ void drawWifiConfigScreen()
     mylcd.drawText(0, 152, "apres validation.", COLOR_GREENYELLOW);
 }
 
-bool initOTA(bool forceWifiConfig)
+bool initOTA()
 {
     drawWifiStatus("WiFi: lecture configuration");
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(false);
     wifiManager.Init(0);
-
-    if (forceWifiConfig)
-    {
-        Serial.println("Wi-Fi configuration requested by PinBoutonSS");
-        drawWifiConfigScreen();
-        wifiManager.setupWiFi(); // Le portail redémarre l'ESP32 après sauvegarde.
-    }
 
     drawWifiStatus("WiFi: connexion (10 s max)");
     if (!waitForStoredWifi(10000))
@@ -1210,12 +1397,14 @@ bool initOTA(bool forceWifiConfig)
         WiFi.mode(WIFI_OFF);
         drawWifiStatus("WiFi absent; mode autonome");
         networkAvailable = false;
+        otaAvailable = false;
         ntpClockValid = false;
         delay(800);
         return false;
     }
 
     networkAvailable = true;
+    otaAvailable = true;
     WiFi.setAutoReconnect(true);
     ArduinoOTA.setHostname(OtaHostname);
 
@@ -1258,10 +1447,32 @@ inline void handleOTA()
     ArduinoOTA.handle();
 }
 
+bool startStandaloneAccessPoint()
+{
+    networkAvailable = false;
+    otaAvailable = false;
+    webServerAvailable = false;
+    ntpClockValid = false;
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_AP);
+    if (!WiFi.softAP(StandaloneApSsid, StandaloneApPassword))
+    {
+        Serial.println("Could not start Stand-alone access point; continuing offline");
+        WiFi.mode(WIFI_OFF);
+        return false;
+    }
+
+    standaloneApMode = true;
+    Serial.printf("Stand-alone AP ready: %s at http://%s/\n",
+                  StandaloneApSsid, WiFi.softAPIP().toString().c_str());
+    return true;
+}
+
 void setup()
 {
     pinMode(PinBoutonSS, INPUT_PULLUP);
-    const bool forceWifiConfig = digitalRead(PinBoutonSS) == LOW;
+    pinMode(PinBoutonMoins, INPUT_PULLUP);
 
     Serial.begin(115200);
     delay(500);
@@ -1273,12 +1484,12 @@ void setup()
     mylcd.begin();
     mylcd.setOrientation(3);
     mylcd.setFont(Terminal6x8); // height 8
+    mylcd.fillRectangle(0, 0, HautScreen, LargScreen, COLOR_BLACK);
     mylcd.println("LCD OK");
 
     MonAxe.DefineY1MinMax(0, ValMaxVoltmetre);
     MonAxe.FlagautoScaleY = 0;
     MonAxe.FlagLinetype1 = 1;
-    MonAxe.InitAxes();
 
     led_record.Stop();
 
@@ -1289,9 +1500,39 @@ void setup()
     timer_display.Init(1000);
     timer_wait_display.Init(500);
 
-    // Démarre le réseau avant le reste pour garder l'OTA disponible en cas
-    // d'erreur d'initialisation d'un périphérique.
-    networkAvailable = initOTA(forceWifiConfig);
+    // Aucun chemin réseau n'est démarré avant que l'utilisateur valide un choix.
+    const BootMode bootMode = chooseBootMode();
+    MonAxe.InitAxes();
+
+    bool shouldStartWebServer = false;
+    if (bootMode == BootMode::Wifi)
+    {
+        networkAvailable = initOTA();
+        shouldStartWebServer = networkAvailable;
+    }
+    else if (bootMode == BootMode::StandaloneAccessPoint)
+    {
+        shouldStartWebServer = startStandaloneAccessPoint();
+    }
+    else if (bootMode == BootMode::StandaloneOffline)
+    {
+        networkAvailable = false;
+        otaAvailable = false;
+        webServerAvailable = false;
+        ntpClockValid = false;
+        WiFi.disconnect(true, false);
+        WiFi.mode(WIFI_OFF);
+    }
+    else // Setup wifi : ouvre le portail sans essayer les identifiants mémorisés.
+    {
+        drawWifiConfigScreen();
+        wifiManager.InitForConfig(0);
+        wifiManager.setupWiFi(); // Le portail redémarre l'ESP32 après sauvegarde.
+        while (true)
+        {
+            delay(10);
+        }
+    }
 
     // Configuration INA3221; le serveur web ne dépend pas du moniteur série.
     mylcd.println("Initialisation INA3221...");
@@ -1303,9 +1544,13 @@ void setup()
         mylcd.println("Erreur: INA3221 introuvable");
         while (1)
         {
-            if (networkAvailable)
+            if (otaAvailable)
             {
                 handleOTA();
+            }
+            if (webServerAvailable)
+            {
+                wifiManager.server.handleClient();
             }
             delay(10);
         }
@@ -1314,26 +1559,38 @@ void setup()
     Sensor_ina3221.setShuntResistance(INA3221_CHANNEL_1, INA3221_CHANNEL_1_SHUNT_OHMS);
 
     Serial.println("Mode WAIT");
-    drawWaitMeasurement(true);
     timer_wait_display.Reset();
-    if (networkAvailable)
+    if (shouldStartWebServer)
     {
         startWebServer();
+    }
+    if (standaloneApMode)
+    {
+        // En mode AP, l'écran TFT reste dédié aux informations de connexion ;
+        // les mesures et commandes sont accessibles depuis WebScope.
+        drawStandaloneAccessScreen();
+    }
+    else
+    {
+        drawWaitMeasurement(true);
     }
 }
 
 void loop()
 {
-    if (networkAvailable)
+    if (otaAvailable)
     {
         handleOTA();
+    }
+    if (webServerAvailable)
+    {
         wifiManager.server.handleClient();
     }
     updateClockSynchronization();
 
     BoutonStartStop.Surveille();
     BoutonMoins.Surveille();
-    if (BoutonStartStop.EventBouton())
+    if (!standaloneApMode && BoutonStartStop.EventBouton())
     {
         if (BoutonStartStop.LongPress)
         {
@@ -1360,7 +1617,7 @@ void loop()
         }
     }
 
-    if (BoutonMoins.EventBouton())
+    if (!standaloneApMode && BoutonMoins.EventBouton())
     {
         if (runtimeMode == RuntimeMode::Cursor)
         {
@@ -1390,7 +1647,7 @@ void loop()
 
     if (runtimeMode == RuntimeMode::Record)
     {
-        if (timer_measure.Check() && !BoutonStartStop.PositionBouton)
+        if (timer_measure.Check() && (standaloneApMode || !BoutonStartStop.PositionBouton))
         {
             timer_measure.Reset();
             indiceLecture++;
