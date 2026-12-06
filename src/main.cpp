@@ -71,12 +71,16 @@ Guptimer timer_wait_display;
 // Flag pour effacer le dernier enreg quand un nouveau record commence
 bool Flag_efface_record_qd_enreg;
 
-// configuration du capteur INA219
+// Configuration du capteur INA3221
 #include <Wire.h>
-#include <Adafruit_INA219.h>
+#include <Adafruit_INA3221.h>
+
+constexpr uint8_t INA3221_I2C_ADDRESS = 0x40;
+constexpr uint8_t INA3221_CHANNEL_1 = 0; // Les canaux de la bibliothèque sont indexés à partir de 0.
+constexpr float INA3221_CHANNEL_1_SHUNT_OHMS = 0.1f; // À adapter à la résistance shunt du module.
 
 // Création de l'instance
-Adafruit_INA219 Sensor_ina219;
+Adafruit_INA3221 Sensor_ina3221;
 // init des variables de lecture
 // float shuntvoltage = 0;
 float busvoltage = 0;
@@ -799,8 +803,8 @@ bool startRecording()
     {
         setCaptureClockAnchor(0);
     }
-    busvoltage = Sensor_ina219.getBusVoltage_V();
-    current_mA = Sensor_ina219.getCurrent_mA();
+    busvoltage = Sensor_ina3221.getBusVoltage(INA3221_CHANNEL_1);
+    current_mA = Sensor_ina3221.getCurrentAmps(INA3221_CHANNEL_1) * 1000.0f;
     MonAxe.AddPlot1(0.0f, busvoltage);
     appendAcquisitionSample(0, busvoltage);
     if (autoScaleYEnabled)
@@ -1289,13 +1293,14 @@ void setup()
     // d'erreur d'initialisation d'un périphérique.
     networkAvailable = initOTA(forceWifiConfig);
 
-    // Configuration INA219; le serveur web ne dépend pas du moniteur série.
-    mylcd.println("Initialisation du INA219...");
+    // Configuration INA3221; le serveur web ne dépend pas du moniteur série.
+    mylcd.println("Initialisation INA3221...");
 
-    // Initialisation du capteur (adresse par défaut 0x40)
-    if (!Sensor_ina219.begin())
+    // Initialisation du capteur sur le canal 1 (adresse I2C par défaut 0x40).
+    Wire.begin();
+    if (!Sensor_ina3221.begin(INA3221_I2C_ADDRESS, &Wire))
     {
-        mylcd.println("Erreur: INA219 introuvable");
+        mylcd.println("Erreur: INA3221 introuvable");
         while (1)
         {
             if (networkAvailable)
@@ -1305,20 +1310,8 @@ void setup()
             delay(10);
         }
     }
-    // Reset complet du capteur
-    Wire.beginTransmission(0x40);
-    Wire.write(0x00); // Registre de configuration
-    Wire.write(0x80); // Bit de Reset
-    Wire.write(0x00);
-    Wire.endTransmission();
-
-    delay(100);
-    Sensor_ina219.setCalibration_32V_2A(); // Re-calibrer proprement
-
-    // OPTIONNEL : Calibration
-    // Par défaut, la bibliothèque configure le capteur pour 32V et 2A.
-    // Pour plus de précision sur de petits courants (ex: < 400mA), on peut utiliser :
-    // ina219.setCalibration_16V_400mA();
+    // Le courant dépend de la résistance shunt réellement montée sur le canal 1.
+    Sensor_ina3221.setShuntResistance(INA3221_CHANNEL_1, INA3221_CHANNEL_1_SHUNT_OHMS);
 
     Serial.println("Mode WAIT");
     drawWaitMeasurement(true);
@@ -1403,8 +1396,8 @@ void loop()
             indiceLecture++;
             const uint64_t elapsedUs = static_cast<uint64_t>(esp_timer_get_time()) - recordStartUs;
             const double currentTime = static_cast<double>(elapsedUs) / 1000000.0;
-            busvoltage = Sensor_ina219.getBusVoltage_V();
-            current_mA = Sensor_ina219.getCurrent_mA();
+            busvoltage = Sensor_ina3221.getBusVoltage(INA3221_CHANNEL_1);
+            current_mA = Sensor_ina3221.getCurrentAmps(INA3221_CHANNEL_1) * 1000.0f;
             appendAcquisitionSample(elapsedUs, busvoltage);
             MonAxe.AddPlot1(static_cast<float>(currentTime), busvoltage);
             if (autoScaleYEnabled)
@@ -1435,8 +1428,8 @@ void loop()
     else if (runtimeMode == RuntimeMode::Wait && timer_measure.Check())
     {
         timer_measure.Reset();
-        busvoltage = Sensor_ina219.getBusVoltage_V();
-        current_mA = Sensor_ina219.getCurrent_mA();
+        busvoltage = Sensor_ina3221.getBusVoltage(INA3221_CHANNEL_1);
+        current_mA = Sensor_ina3221.getCurrentAmps(INA3221_CHANNEL_1) * 1000.0f;
     }
 
     if (runtimeMode == RuntimeMode::Wait && !webAddressVisible && timer_wait_display.Check())
