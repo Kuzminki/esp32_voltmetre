@@ -22,7 +22,6 @@
 
     * { box-sizing: border-box; }
     body {
-      min-width: 320px;
       min-height: 100vh;
       margin: 0;
       background: var(--bg);
@@ -53,6 +52,7 @@
       box-shadow: 0 12px 28px rgb(0 0 0 / 12%);
     }
     .settings { grid-area: settings; }
+    .settings .panel-heading { margin-bottom: 0; }
     .scope { grid-area: scope; }
     .measurements { grid-area: measures; }
     .cursor-controls { grid-area: cursor; }
@@ -139,7 +139,7 @@
     .button.repeat { touch-action: none; user-select: none; -webkit-user-select: none; }
 
     .scope { display: flex; flex-direction: column; }
-    .scope .panel-heading { margin-bottom: 8px; }
+    .scope .panel-heading { margin-bottom: 16px; }
     .scope-meta { color: var(--muted); font-size: .84rem; font-variant-numeric: tabular-nums; }
     .chart-wrap {
       position: relative;
@@ -150,13 +150,17 @@
       border: 1px solid #293b4a;
       border-radius: 13px;
       background: #121d27;
+      touch-action: manipulation;
     }
-    canvas { display: block; width: 100%; height: 100%; touch-action: manipulation; }
+    canvas { display: block; width: 100%; height: 100%; touch-action: manipulation; cursor: crosshair; }
     .cursor-readout {
-      min-height: 1.45em;
-      margin: 10px 2px 0;
+      display: flex;
+      align-items: center;
+      height: 40px;
+      margin: 8px 2px 0;
       color: var(--green);
-      font-size: .9rem;
+      font-size: 1rem;
+      font-weight: 750;
       font-variant-numeric: tabular-nums;
     }
     .cursor-controls { display: flex; align-items: center; gap: 10px; }
@@ -181,10 +185,26 @@
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
-    .actions { display: flex; flex-direction: column; justify-content: center; gap: 0; }
     .action-buttons { display: flex; gap: 10px; }
     .action-buttons .button { flex: 1 1 0; }
-    .action-message { display: block; min-height: 1.3em; margin: 8px 2px 0; color: var(--muted); font-size: .82rem; }
+    .notice {
+      display: flex;
+      align-items: center;
+      width: 100%;
+      height: 52px;
+      margin: 10px 0 0;
+      padding: 6px 10px;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: #121d27;
+      color: var(--muted);
+      font-size: .82rem;
+      line-height: 1.25;
+      overflow-wrap: anywhere;
+    }
+    .notice.error { border-color: #834650; color: #ff9b91; }
+    .notice.success { border-color: #328257; color: var(--green); }
 
     @media (max-width: 1080px) {
       .layout {
@@ -242,14 +262,18 @@
       </div>
 
       <fieldset>
-        <legend>Fréquence d’échantillonnage</legend>
-        <label><input type="radio" name="sample-rate" value="1"> 1 Hz</label>
-        <label><input type="radio" name="sample-rate" value="2"> 2 Hz</label>
-        <label><input type="radio" name="sample-rate" value="5"> 5 Hz</label>
-        <label><input type="radio" name="sample-rate" value="10" checked> 10 Hz</label>
+        <legend>Période d’échantillonnage</legend>
+        <label><input type="radio" name="sample-interval" value="100" checked> 100 ms</label>
+        <label><input type="radio" name="sample-interval" value="200"> 200 ms</label>
+        <label><input type="radio" name="sample-interval" value="500"> 500 ms</label>
+        <label><input type="radio" name="sample-interval" value="1000"> 1 s</label>
+        <label><input type="radio" name="sample-interval" value="2000"> 2 s</label>
+        <label><input type="radio" name="sample-interval" value="5000"> 5 s</label>
+        <label><input type="radio" name="sample-interval" value="10000"> 10 s</label>
+        <label><input type="radio" name="sample-interval" value="30000"> 30 s</label>
       </fieldset>
 
-      <p class="hint">Les réglages de démonstration restent modifiables avant l’enregistrement.</p>
+      <p class="hint">Les réglages sont modifiables en attente et appliqués au prochain enregistrement.</p>
     </section>
 
     <section class="panel scope" aria-labelledby="scope-title">
@@ -263,11 +287,11 @@
       <div class="chart-wrap">
         <canvas id="plot" aria-label="Tracé fictif de tension en fonction du temps"></canvas>
       </div>
-      <p id="cursor-readout" class="cursor-readout" aria-live="polite">Données de démonstration — aucun appareil connecté.</p>
+      <div id="cursor-readout" class="cursor-readout" aria-live="polite"></div>
     </section>
 
     <section class="panel cursor-controls" aria-label="Commandes du curseur">
-      <button class="button cursor-enter" id="cursor-toggle" type="button">Mode curseur</button>
+      <button class="button cursor-enter" id="cursor-toggle" type="button">Curseur Web</button>
       <button class="button repeat" id="previous" type="button" aria-label="Point précédent">◀ Précédent</button>
       <button class="button repeat" id="next" type="button" aria-label="Point suivant">Suivant ▶</button>
     </section>
@@ -289,391 +313,273 @@
         <button class="button primary" id="record-toggle" type="button">Démarrer</button>
         <button class="button danger" id="erase" type="button">Effacer</button>
       </div>
-      <span id="action-message" class="action-message" role="status"></span>
+      <div id="action-message" class="notice success" role="status" aria-live="polite">Démonstration locale — aucun appareil connecté.</div>
     </section>
   </main>
 
   <script>
     (() => {
       const $ = (id) => document.getElementById(id);
-      const canvas = $("plot");
-      const ctx = canvas.getContext("2d");
-      const sampleRateInputs = [...document.querySelectorAll('input[name="sample-rate"]')];
+      const canvas = $('plot');
+      const ctx = canvas.getContext('2d');
+      const sampleInputs = [...document.querySelectorAll('input[name="sample-interval"]')];
       const maxSensorVoltage = 32;
+      const initialEpoch = Date.now() - 6300;
       let points = Array.from({ length: 64 }, (_, index) => {
         const time = index * 0.1;
-        return { time, voltage: demoVoltage(time) };
+        return [index, time, demoVoltage(time), initialEpoch + time * 1000];
       });
-      let mode = "wait";
-      let cursorIndex = -1;
-      let scaleMode = "fixed";
+      let nextSequence = points.length;
+      let mode = 'wait';
+      let webCursorActive = false;
+      let webCursorIndex = -1;
+      let scaleMode = 'fixed';
       let fixedYMin = 0;
       let fixedYMax = 32;
-      let samplingRateHz = 10;
+      let samplingIntervalMs = 100;
       let currentMilliamp = 84.7;
       let sampleTimer = null;
-      let recordStartedAt = null;
+      let captureStart = null;
+      let captureEpoch = initialEpoch;
+      let chart = null;
 
       function demoVoltage(time) {
         return 12.4 + Math.sin(time * 1.8) * 0.85 + Math.sin(time * 4.7) * 0.12;
       }
-
-      function format(value, decimals = 1) {
-        return Number(value).toLocaleString("fr-FR", {
-          minimumFractionDigits: decimals,
-          maximumFractionDigits: decimals
-        });
+      function showMessage(message, error = false) {
+        const el = $('action-message');
+        el.textContent = message;
+        el.className = `notice ${error ? 'error' : 'success'}`;
       }
-
-      function setMessage(message) {
-        $("action-message").textContent = message;
-      }
-
-      function currentVoltage() {
-        return points.length ? points[points.length - 1].voltage : 0;
-      }
-
       function updateReadings() {
-        if (!points.length) {
-          $("voltage").textContent = "— V";
-          $("current").textContent = "— mA";
-          $("power").textContent = "— mW";
-          return;
-        }
-        const voltage = currentVoltage();
-        const powerMilliwatt = voltage * currentMilliamp;
-        $("voltage").textContent = `${format(voltage, 3)} V`;
-        $("current").textContent = `${format(currentMilliamp, 1)} mA`;
-        $("power").textContent = `${format(powerMilliwatt, 1)} mW`;
+        const voltage = points.length ? points[points.length - 1][2] : null;
+        $('voltage').textContent = voltage === null ? '— V' : `${voltage.toFixed(2)} V`;
+        $('current').textContent = `${currentMilliamp.toFixed(1)} mA`;
+        $('power').textContent = voltage === null ? '— mW' : `${(voltage * currentMilliamp).toFixed(1)} mW`;
       }
-
-      function updateBounds(changed) {
-        const minInput = $("ymin");
-        const maxInput = $("ymax");
-        let minValue = Number(minInput.value);
-        let maxValue = Number(maxInput.value);
-
-        if (changed === "min" && minValue >= maxValue) {
-          minValue = Math.max(0, Math.round((maxValue - 0.1) * 10) / 10);
-        }
-        if (changed === "max" && maxValue <= minValue) {
-          maxValue = Math.min(maxSensorVoltage, Math.round((minValue + 0.1) * 10) / 10);
-        }
-
+      function setRangeControls(minValue, maxValue) {
+        const minInput = $('ymin');
+        const maxInput = $('ymax');
         minInput.max = (maxValue - 0.1).toFixed(1);
         maxInput.min = (minValue + 0.1).toFixed(1);
         minInput.value = minValue.toFixed(1);
         maxInput.value = maxValue.toFixed(1);
+        $('ymin-value').value = `${minValue.toFixed(1)} V`;
+        $('ymax-value').value = `${maxValue.toFixed(1)} V`;
+      }
+      function updateBounds(changed) {
+        let minValue = Number($('ymin').value);
+        let maxValue = Number($('ymax').value);
+        if (changed === 'min' && minValue >= maxValue) minValue = Math.max(0, Math.round((maxValue - 0.1) * 10) / 10);
+        if (changed === 'max' && maxValue <= minValue) maxValue = Math.min(maxSensorVoltage, Math.round((minValue + 0.1) * 10) / 10);
         fixedYMin = minValue;
         fixedYMax = maxValue;
-        $("ymin-value").value = `${format(minValue)} V`;
-        $("ymax-value").value = `${format(maxValue)} V`;
+        setRangeControls(minValue, maxValue);
         drawChart();
       }
-
       function chartBounds() {
-        if (scaleMode === "fixed") return { min: fixedYMin, max: fixedYMax };
-        if (!points.length) return { min: 0, max: maxSensorVoltage };
-        const values = points.map((point) => point.voltage);
-        const low = Math.max(0, Math.min(...values));
-        const high = Math.min(maxSensorVoltage, Math.max(...values));
-        const padding = Math.max((high - low) * 0.14, 0.15);
-        return {
-          min: Math.max(0, low - padding),
-          max: Math.min(maxSensorVoltage, high + padding)
-        };
+        if (scaleMode === 'fixed' || !points.length) return { min: fixedYMin, max: fixedYMax };
+        let low = Infinity;
+        let high = -Infinity;
+        points.forEach((point) => { low = Math.min(low, point[2]); high = Math.max(high, point[2]); });
+        if (high <= low) { low -= 0.1; high += 0.1; }
+        else { const margin = (high - low) * 0.05; low = Math.max(0, low - margin); high += margin; }
+        return { min: low, max: high };
       }
-
+      function timeLabel(epoch, includeDate = false) {
+        if (!Number.isFinite(epoch)) return '—';
+        const options = includeDate
+          ? { timeZone: 'Europe/Luxembourg', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }
+          : { timeZone: 'Europe/Luxembourg', hour: '2-digit', minute: '2-digit', second: '2-digit' };
+        return new Date(epoch).toLocaleString('fr-LU', options);
+      }
       function drawChart() {
         const rect = canvas.getBoundingClientRect();
         if (!rect.width || !rect.height) return;
         const dpr = window.devicePixelRatio || 1;
-        canvas.width = Math.round(rect.width * dpr);
-        canvas.height = Math.round(rect.height * dpr);
+        if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
+          canvas.width = Math.round(rect.width * dpr);
+          canvas.height = Math.round(rect.height * dpr);
+        }
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, rect.width, rect.height);
-
-        const plot = { left: 56, right: rect.width - 18, top: 18, bottom: rect.height - 38 };
-        const width = plot.right - plot.left;
-        const height = plot.bottom - plot.top;
-        if (width <= 0 || height <= 0) return;
-        const lastTime = points.length ? points[points.length - 1].time : 8;
-        const xMin = Math.max(0, lastTime - 8);
-        const xMax = Math.max(8, lastTime);
+        const area = { left: 54, right: rect.width - 14, top: 38, bottom: rect.height - 58 };
+        let xmin = points.length ? points[0][1] : 0;
+        let xmax = points.length ? points[points.length - 1][1] : 1;
+        if (xmax <= xmin) xmax = xmin + 1;
         const bounds = chartBounds();
-        const yRange = Math.max(0.1, bounds.max - bounds.min);
-        const x = (time) => plot.left + ((time - xMin) / (xMax - xMin)) * width;
-        const y = (voltage) => plot.bottom - ((voltage - bounds.min) / yRange) * height;
+        let ymin = bounds.min;
+        let ymax = bounds.max;
+        if (!Number.isFinite(ymin) || !Number.isFinite(ymax) || ymax <= ymin) { ymin = 0; ymax = maxSensorVoltage; }
+        const xmap = (time) => area.left + ((time - xmin) / (xmax - xmin)) * (area.right - area.left);
+        const ymap = (voltage) => area.bottom - ((voltage - ymin) / (ymax - ymin)) * (area.bottom - area.top);
 
-        ctx.font = "12px system-ui, sans-serif";
+        ctx.strokeStyle = '#344656';
         ctx.lineWidth = 1;
-        ctx.strokeStyle = "#2b3a49";
-        ctx.fillStyle = "#a8bac8";
-        ctx.textAlign = "right";
-        ctx.textBaseline = "middle";
-        for (let tick = 0; tick <= 4; tick += 1) {
-          const value = bounds.min + (yRange * tick) / 4;
-          const yy = y(value);
-          ctx.beginPath();
-          ctx.moveTo(plot.left, yy);
-          ctx.lineTo(plot.right, yy);
-          ctx.stroke();
-          ctx.fillText(`${format(value, 1)} V`, plot.left - 9, yy);
+        ctx.fillStyle = '#a8bac8';
+        ctx.font = '12px system-ui';
+        ctx.textAlign = 'left';
+        for (let tick = 0; tick < 5; tick += 1) {
+          const y = area.top + tick * (area.bottom - area.top) / 4;
+          ctx.beginPath(); ctx.moveTo(area.left, y); ctx.lineTo(area.right, y); ctx.stroke();
+          ctx.fillText(`${(ymax - tick * (ymax - ymin) / 4).toFixed(2)} V`, 2, y + 4);
         }
-
-        ctx.textAlign = "center";
-        ctx.textBaseline = "top";
-        for (let tick = 0; tick <= 4; tick += 1) {
-          const time = xMin + ((xMax - xMin) * tick) / 4;
-          const xx = x(time);
-          ctx.beginPath();
-          ctx.moveTo(xx, plot.top);
-          ctx.lineTo(xx, plot.bottom);
-          ctx.stroke();
-          ctx.fillText(`${format(time, 1)} s`, xx, plot.bottom + 10);
+        ctx.beginPath(); ctx.moveTo(area.left, area.top); ctx.lineTo(area.left, area.bottom); ctx.lineTo(area.right, area.bottom); ctx.stroke();
+        ctx.fillText('Temps écoulé', area.left, 15);
+        ctx.fillText('Heure réelle (Europe/Luxembourg)', area.left, rect.height - 7);
+        for (let tick = 0; tick < 5; tick += 1) {
+          const elapsed = xmin + (xmax - xmin) * tick / 4;
+          const x = xmap(elapsed);
+          ctx.textAlign = tick === 0 ? 'left' : tick === 4 ? 'right' : 'center';
+          ctx.fillText(`${elapsed.toFixed(2)} s`, x, 31);
+          ctx.fillText(captureEpoch === null ? '—' : timeLabel(captureEpoch + elapsed * 1000), x, area.bottom + 20);
         }
-
         if (points.length) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(plot.left, plot.top, width, height);
-          ctx.clip();
-          ctx.beginPath();
+          ctx.strokeStyle = '#68b9ff'; ctx.lineWidth = 2; ctx.beginPath();
           points.forEach((point, index) => {
-            if (index === 0) ctx.moveTo(x(point.time), y(point.voltage));
-            else ctx.lineTo(x(point.time), y(point.voltage));
+            const x = xmap(point[1]); const y = ymap(point[2]);
+            if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
           });
-          ctx.strokeStyle = "#68b9ff";
-          ctx.lineWidth = 2.5;
-          ctx.lineJoin = "round";
           ctx.stroke();
-
-          if (mode === "cursor" && cursorIndex >= 0 && points[cursorIndex]) {
-            const point = points[cursorIndex];
-            const cursorX = x(point.time);
-            const cursorY = y(point.voltage);
-            ctx.beginPath();
-            ctx.moveTo(cursorX, plot.top);
-            ctx.lineTo(cursorX, plot.bottom);
-            ctx.strokeStyle = "#71e0a1";
-            ctx.lineWidth = 1.5;
-            ctx.setLineDash([5, 5]);
-            ctx.stroke();
-            ctx.setLineDash([]);
-            ctx.beginPath();
-            ctx.arc(cursorX, cursorY, 5, 0, Math.PI * 2);
-            ctx.fillStyle = "#71e0a1";
-            ctx.fill();
+          if (webCursorActive && points[webCursorIndex]) {
+            const selected = points[webCursorIndex];
+            const px = xmap(selected[1]); const py = ymap(selected[2]);
+            ctx.fillStyle = '#71e0a1'; ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fill();
+            const tipWidth = 142; const tipHeight = 48;
+            let tipX = px + 12;
+            if (tipX + tipWidth > area.right) tipX = px - tipWidth - 12;
+            tipX = Math.max(area.left + 3, Math.min(area.right - tipWidth - 3, tipX));
+            const tipY = Math.max(area.top + 3, Math.min(area.bottom - tipHeight - 3, py - tipHeight / 2));
+            ctx.save(); ctx.fillStyle = 'rgba(16,25,35,.96)'; ctx.strokeStyle = '#71e0a1'; ctx.lineWidth = 1;
+            ctx.fillRect(tipX, tipY, tipWidth, tipHeight); ctx.strokeRect(tipX, tipY, tipWidth, tipHeight);
+            ctx.fillStyle = '#b4ffcf'; ctx.font = '12px system-ui'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+            ctx.fillText(`t: ${selected[1].toFixed(2)} s`, tipX + 8, tipY + 7);
+            ctx.fillText(`y: ${selected[2].toFixed(3)} V`, tipX + 8, tipY + 25); ctx.restore();
           }
-          ctx.restore();
+          chart = { area, xmap, ymap, xmin, xmax };
+        } else {
+          chart = null; ctx.fillStyle = '#a8bac8'; ctx.textAlign = 'center';
+          ctx.fillText('Aucune mesure enregistrée', rect.width / 2, (area.top + area.bottom) / 2);
         }
-
-        const count = points.length;
-        $("point-count").textContent = `${count} ${count === 1 ? "point" : "points"}`;
       }
-
       function render() {
-        const modeBadge = $("mode");
-        modeBadge.textContent = mode === "record" ? "ENREGISTREMENT" : mode === "cursor" ? "CURSEUR" : "ATTENTE";
-        modeBadge.className = `badge${mode === "record" ? " record" : mode === "cursor" ? " cursor" : ""}`;
-
-        const cursorToggle = $("cursor-toggle");
-        const inCursorMode = mode === "cursor";
-        cursorToggle.textContent = inCursorMode ? "Quitter le curseur" : "Mode curseur";
-        cursorToggle.className = `button ${inCursorMode ? "cursor-exit" : "cursor-enter"}`;
-        cursorToggle.disabled = mode === "record" || (!inCursorMode && points.length === 0);
-        $("previous").disabled = !inCursorMode || cursorIndex <= 0;
-        $("next").disabled = !inCursorMode || cursorIndex >= points.length - 1;
-        $("record-toggle").textContent = mode === "record" ? "Arrêter" : "Démarrer";
-        $("record-toggle").className = `button ${mode === "record" ? "danger" : "primary"}`;
-        $("record-toggle").disabled = inCursorMode;
-        $("erase").disabled = points.length === 0;
-
-        $("scale-toggle").textContent = `Échelle Y : ${scaleMode === "auto" ? "automatique" : "fixe"}`;
-        $("scale-toggle").setAttribute("aria-pressed", String(scaleMode === "auto"));
-        $("fixed-bounds").hidden = scaleMode === "auto";
-        $("ymin").disabled = mode !== "wait" || scaleMode === "auto";
-        $("ymax").disabled = mode !== "wait" || scaleMode === "auto";
-        $("scale-toggle").disabled = mode !== "wait";
-        sampleRateInputs.forEach((input) => {
-          input.disabled = mode !== "wait";
-          input.checked = Number(input.value) === samplingRateHz;
-        });
-
+        $('mode').textContent = mode === 'record' ? 'ENREGISTREMENT' : 'ATTENTE';
+        $('mode').className = `badge${mode === 'record' ? ' record' : ''}`;
+        $('point-count').textContent = `${points.length.toLocaleString('fr-LU')} point${points.length === 1 ? '' : 's'}`;
+        $('record-toggle').textContent = mode === 'record' ? 'Arrêter' : 'Démarrer';
+        $('record-toggle').className = `button ${mode === 'record' ? 'danger' : 'primary'}`;
+        $('cursor-toggle').textContent = webCursorActive ? 'Quitter le curseur Web' : 'Curseur Web';
+        $('cursor-toggle').className = `button ${webCursorActive ? 'cursor-exit' : 'cursor-enter'}`;
+        $('cursor-toggle').disabled = points.length === 0;
+        $('previous').disabled = !webCursorActive || webCursorIndex <= 0;
+        $('next').disabled = !webCursorActive || webCursorIndex >= points.length - 1;
+        $('erase').disabled = mode === 'record' || points.length === 0;
+        if (webCursorActive && points[webCursorIndex]) {
+          const point = points[webCursorIndex];
+          $('cursor-readout').textContent = `Point ${point[0] + 1} · ${point[1].toFixed(2)} s · ${point[2].toFixed(3)} V · ${timeLabel(point[3], true)}`;
+        } else $('cursor-readout').textContent = '';
+        const locked = mode !== 'wait';
+        $('scale-toggle').disabled = locked;
+        $('scale-toggle').textContent = `Échelle Y : ${scaleMode === 'auto' ? 'automatique' : 'fixe'}`;
+        $('scale-toggle').setAttribute('aria-pressed', String(scaleMode === 'auto'));
+        $('fixed-bounds').hidden = scaleMode === 'auto';
+        $('ymin').disabled = locked || scaleMode === 'auto';
+        $('ymax').disabled = locked || scaleMode === 'auto';
+        sampleInputs.forEach((input) => { input.disabled = locked; input.checked = Number(input.value) === samplingIntervalMs; });
         updateReadings();
-        updateCursorReadout();
         drawChart();
       }
-
-      function updateCursorReadout() {
-        const output = $("cursor-readout");
-        if (mode !== "cursor" || cursorIndex < 0 || !points[cursorIndex]) {
-          output.textContent = mode === "record"
-            ? "Enregistrement de démonstration en cours…"
-            : "Données de démonstration — aucun appareil connecté.";
-          return;
-        }
-        const point = points[cursorIndex];
-        output.textContent = `Point ${cursorIndex + 1} — ${format(point.time, 2)} s, ${format(point.voltage, 3)} V`;
-      }
-
-      function setMode(nextMode) {
-        mode = nextMode;
-        if (sampleTimer !== null) {
-          clearInterval(sampleTimer);
-          sampleTimer = null;
-        }
-        if (mode === "record") {
-          points = [];
-          cursorIndex = -1;
-          currentMilliamp = 84.7;
-          recordStartedAt = performance.now();
-          points.push({ time: 0, voltage: demoVoltage(0) });
-          sampleTimer = setInterval(addDemoPoint, 1000 / samplingRateHz);
-          setMessage("Nouvel enregistrement simulé — temps remis à 0 s");
-        } else if (mode === "cursor") {
-          cursorIndex = points.length - 1;
-          setMessage("Mode curseur simulé");
-        } else {
-          recordStartedAt = null;
-          setMessage("Aucune commande envoyée à l’appareil");
-        }
-        render();
-      }
-
       function addDemoPoint() {
-        if (mode !== "record" || recordStartedAt === null) return;
-        const time = (performance.now() - recordStartedAt) / 1000;
-        const last = points[points.length - 1];
-        if (last && time <= last.time) return;
-        points.push({ time, voltage: demoVoltage(time) });
-        currentMilliamp = 84.7 + Math.sin(time * 0.7) * 4.2;
-        if (points.length > 260) {
-          points.shift();
-          if (cursorIndex >= 0) cursorIndex -= 1;
-        }
+        if (mode !== 'record' || captureStart === null) return;
+        const elapsed = (performance.now() - captureStart) / 1000;
+        if (points.length && elapsed <= points[points.length - 1][1]) return;
+        points.push([nextSequence++, elapsed, demoVoltage(elapsed), captureEpoch + elapsed * 1000]);
+        currentMilliamp = 84.7 + Math.sin(elapsed * 0.7) * 4.2;
+        if (points.length > 3001) points.shift();
         render();
       }
-
+      function startRecording() {
+        if (sampleTimer !== null) clearInterval(sampleTimer);
+        points = []; nextSequence = 0; webCursorIndex = -1; webCursorActive = false;
+        mode = 'record'; captureStart = performance.now(); captureEpoch = Date.now(); currentMilliamp = 84.7;
+        points.push([nextSequence++, 0, demoVoltage(0), captureEpoch]);
+        sampleTimer = setInterval(addDemoPoint, samplingIntervalMs);
+        showMessage('Nouvel enregistrement simulé — temps remis à 0 s.');
+        render();
+      }
+      function stopRecording() {
+        if (sampleTimer !== null) clearInterval(sampleTimer);
+        sampleTimer = null; captureStart = null; mode = 'wait';
+        showMessage('Enregistrement simulé arrêté.');
+        render();
+      }
       function moveCursor(delta) {
-        if (mode !== "cursor" || !points.length) return;
-        cursorIndex = Math.max(0, Math.min(points.length - 1, cursorIndex + delta));
-        setMessage("Curseur déplacé dans le tracé fictif");
+        if (!webCursorActive || !points.length) return;
+        webCursorIndex = Math.max(0, Math.min(points.length - 1, webCursorIndex + delta));
         render();
       }
-
-      function bindRepeat(button, delta) {
-        let holdTimer = null;
-        let repeatTimer = null;
-        let pressed = false;
-        let longPress = false;
-        let suppressClick = false;
-
+      function bindRepeat(id, delta) {
+        const button = $(id);
+        let holdTimer = null; let repeatTimer = null; let pressed = false; let longPress = false; let suppressClick = false;
         const stop = () => {
           pressed = false;
           if (holdTimer !== null) clearTimeout(holdTimer);
           if (repeatTimer !== null) clearTimeout(repeatTimer);
-          holdTimer = null;
-          repeatTimer = null;
-          if (longPress) {
-            suppressClick = true;
-            setTimeout(() => { suppressClick = false; }, 350);
-          }
+          holdTimer = null; repeatTimer = null;
+          if (longPress) { suppressClick = true; setTimeout(() => { suppressClick = false; }, 350); }
         };
-        const repeatStep = () => {
-          if (!pressed || button.disabled) return;
-          moveCursor(delta);
-          repeatTimer = setTimeout(repeatStep, 125);
-        };
-
-        button.addEventListener("pointerdown", (event) => {
+        const repeat = () => { if (!pressed || button.disabled) return; moveCursor(delta); repeatTimer = setTimeout(repeat, 130); };
+        button.addEventListener('pointerdown', (event) => {
           if (event.button !== 0 || button.disabled) return;
-          pressed = true;
-          longPress = false;
+          pressed = true; longPress = false;
           if (button.setPointerCapture) button.setPointerCapture(event.pointerId);
-          holdTimer = setTimeout(() => {
-            holdTimer = null;
-            longPress = true;
-            repeatStep();
-          }, 380);
+          holdTimer = setTimeout(() => { holdTimer = null; longPress = true; repeat(); }, 380);
         });
-        button.addEventListener("pointerup", stop);
-        button.addEventListener("pointercancel", stop);
-        button.addEventListener("lostpointercapture", stop);
-        button.addEventListener("click", (event) => {
-          if (suppressClick) {
-            event.preventDefault();
-            suppressClick = false;
-            return;
-          }
+        button.addEventListener('pointerup', stop);
+        button.addEventListener('pointercancel', stop);
+        button.addEventListener('lostpointercapture', stop);
+        button.addEventListener('click', (event) => {
+          if (suppressClick) { event.preventDefault(); suppressClick = false; return; }
           moveCursor(delta);
         });
-        button.addEventListener("contextmenu", (event) => event.preventDefault());
+        button.addEventListener('contextmenu', (event) => event.preventDefault());
       }
-
       function selectNearestPoint(event) {
-        if (mode !== "cursor" || !points.length) return;
+        if (!webCursorActive || !chart || !points.length) return;
         const rect = canvas.getBoundingClientRect();
-        const bounds = chartBounds();
-        const plot = { left: 56, right: rect.width - 18 };
-        const lastTime = points[points.length - 1].time;
-        const xMin = Math.max(0, lastTime - 8);
-        const xMax = Math.max(8, lastTime);
-        const pointerX = event.clientX - rect.left;
-        let bestIndex = -1;
-        let bestDistance = Infinity;
+        const x = event.clientX - rect.left; const y = event.clientY - rect.top;
+        let best = 0; let bestDistance = Infinity;
         points.forEach((point, index) => {
-          const pointX = plot.left + ((point.time - xMin) / (xMax - xMin)) * (plot.right - plot.left);
-          const distance = Math.abs(pointX - pointerX);
-          if (distance < bestDistance) {
-            bestDistance = distance;
-            bestIndex = index;
-          }
+          const dx = chart.xmap(point[1]) - x; const dy = chart.ymap(point[2]) - y;
+          const distance = dx * dx + dy * dy;
+          if (distance < bestDistance) { bestDistance = distance; best = index; }
         });
-        if (bestIndex >= 0) {
-          cursorIndex = bestIndex;
-          setMessage(`Échelle visible : ${format(bounds.min)}–${format(bounds.max)} V`);
-          render();
-        }
+        webCursorIndex = best; render();
       }
 
-      $("scale-toggle").addEventListener("click", () => {
-        if (mode !== "wait") return;
-        scaleMode = scaleMode === "fixed" ? "auto" : "fixed";
+      $('scale-toggle').addEventListener('click', () => { scaleMode = scaleMode === 'fixed' ? 'auto' : 'fixed'; render(); });
+      $('ymin').addEventListener('input', () => updateBounds('min'));
+      $('ymax').addEventListener('input', () => updateBounds('max'));
+      $('record-toggle').addEventListener('click', () => mode === 'record' ? stopRecording() : startRecording());
+      $('cursor-toggle').addEventListener('click', () => {
+        webCursorActive = !webCursorActive;
+        if (webCursorActive) webCursorIndex = points.length - 1;
         render();
       });
-      $("ymin").addEventListener("input", () => updateBounds("min"));
-      $("ymax").addEventListener("input", () => updateBounds("max"));
-      sampleRateInputs.forEach((input) => input.addEventListener("change", () => {
-        samplingRateHz = Number(input.value);
-        if (mode === "record") {
-          clearInterval(sampleTimer);
-          sampleTimer = setInterval(addDemoPoint, 1000 / samplingRateHz);
-        }
-        setMessage(`Fréquence de démonstration : ${samplingRateHz} Hz`);
+      $('erase').addEventListener('click', () => {
+        if (mode === 'record' || !points.length || !window.confirm('Effacer tous les points enregistrés ?')) return;
+        points = []; nextSequence = 0; webCursorIndex = -1; webCursorActive = false;
+        currentMilliamp = 0; showMessage('Tracé de démonstration effacé.'); render();
+      });
+      sampleInputs.forEach((input) => input.addEventListener('change', () => {
+        samplingIntervalMs = Number(input.value);
+        showMessage('Période appliquée au prochain enregistrement.');
         render();
       }));
-      $("record-toggle").addEventListener("click", () => setMode(mode === "record" ? "wait" : "record"));
-      $("cursor-toggle").addEventListener("click", () => setMode(mode === "cursor" ? "wait" : "cursor"));
-      $("erase").addEventListener("click", () => {
-        if (sampleTimer !== null) {
-          clearInterval(sampleTimer);
-          sampleTimer = null;
-        }
-        points = [];
-        cursorIndex = -1;
-        currentMilliamp = 0;
-        mode = "wait";
-        recordStartedAt = null;
-        setMessage("Tracé fictif effacé");
-        render();
-      });
-      $("plot").addEventListener("pointerdown", selectNearestPoint);
-      bindRepeat($("previous"), -1);
-      bindRepeat($("next"), 1);
-      window.addEventListener("resize", drawChart);
-
-      updateBounds();
+      canvas.addEventListener('pointerup', selectNearestPoint);
+      bindRepeat('previous', -1); bindRepeat('next', 1);
+      window.addEventListener('resize', drawChart);
+      setRangeControls(fixedYMin, fixedYMax);
       render();
     })();
   </script>

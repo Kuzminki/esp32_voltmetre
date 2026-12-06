@@ -2,7 +2,12 @@
 #include <ArduinoOTA.h>
 #include <GupWifi.h>
 #include <WiFi.h>
+#include <esp_timer.h>
+#include <esp_system.h>
 #include <math.h>
+#include <sys/time.h>
+#include <time.h>
+#include <stdlib.h>
 
 
 ////////////////////////////////////////
@@ -61,6 +66,7 @@ auto led_record = JLed(26).MaxBrightness(58).On().Forever();
 #include <Guptime.h>
 Guptimer timer_measure;
 Guptimer timer_display;
+Guptimer timer_wait_display;
 
 // Flag pour effacer le dernier enreg quand un nouveau record commence
 bool Flag_efface_record_qd_enreg;
@@ -87,15 +93,33 @@ enum class RuntimeMode
 
 RuntimeMode runtimeMode = RuntimeMode::Wait;
 int cursorIndex = -1;
+uint64_t cursorSequence = 0;
+uint64_t lcdWindowFirstSequence = 0;
 bool webAddressVisible = false;
-unsigned long recordStartMillis = 0;
+bool waitDisplayInitialized = false;
+String lastWaitDisplayText;
+uint64_t recordStartUs = 0;
 bool autoScaleYEnabled = false;
 float fixedYMin = 0.0f;
 float fixedYMax = 32.0f;
-int samplingRateHz = 10;
+uint32_t samplingIntervalMs = 100;
+bool networkAvailable = false;
+bool ntpClockValid = false;
+bool captureClockValid = false;
+int64_t captureClockAnchorEpochMs = 0;
+uint64_t captureClockAnchorElapsedUs = 0;
+
+constexpr uint64_t AcquisitionHistoryCapacity = 3001;
+uint64_t acquisitionTotalSamples = 0;
+uint64_t acquisitionElapsedUs[AcquisitionHistoryCapacity] = {};
+uint16_t acquisitionMillivolts[AcquisitionHistoryCapacity] = {};
+uint64_t activeTraceId = 0;
+
+constexpr uint32_t AllowedSamplingIntervalsMs[] = {100, 200, 500, 1000, 2000, 5000, 10000, 30000};
 
 // La configuration Wi-Fi est conservée en EEPROM par GupWiFi.
 GupWiFi wifiManager;
+Gup_web_time networkClock;
 constexpr char OtaHostname[] = "gup-voltmetre";
 
 const char WebScopePage[] PROGMEM = R"rawliteral(
@@ -140,11 +164,15 @@ const char WebScopePage[] PROGMEM = R"rawliteral(
         <div class="setting-group"><label class="setting-label" for="ymax"><span>Vmax</span><output id="ymax-value" for="ymax">32,0 V</output></label><input id="ymax" type="range" min="0.1" max="32" step="0.1" value="32"></div>
       </div>
     </div>
-    <fieldset id="sample-rates"><legend>Fréquence d’échantillonnage</legend>
-      <label><input type="radio" name="sample-rate" value="1"> 1 Hz</label>
-      <label><input type="radio" name="sample-rate" value="2"> 2 Hz</label>
-      <label><input type="radio" name="sample-rate" value="5"> 5 Hz</label>
-      <label><input type="radio" name="sample-rate" value="10" checked> 10 Hz</label>
+    <fieldset id="sample-rates"><legend>Période d’échantillonnage</legend>
+      <label><input type="radio" name="sample-interval" value="100" checked> 100 ms</label>
+      <label><input type="radio" name="sample-interval" value="200"> 200 ms</label>
+      <label><input type="radio" name="sample-interval" value="500"> 500 ms</label>
+      <label><input type="radio" name="sample-interval" value="1000"> 1 s</label>
+      <label><input type="radio" name="sample-interval" value="2000"> 2 s</label>
+      <label><input type="radio" name="sample-interval" value="5000"> 5 s</label>
+      <label><input type="radio" name="sample-interval" value="10000"> 10 s</label>
+      <label><input type="radio" name="sample-interval" value="30000"> 30 s</label>
     </fieldset>
     <p class="hint">Les réglages sont modifiables en attente et appliqués au prochain enregistrement.</p>
   </section>
@@ -177,16 +205,21 @@ const char WebScopePage[] PROGMEM = R"rawliteral(
 <script>
 const $=id=>document.getElementById(id), canvas=$('plot'), ctx=canvas.getContext('2d');
 let state=null, points=[], chart=null, busy=false, commandMessage='', settingsEditing=false;
-const labels={wait:'ATTENTE',record:'ENREGISTREMENT',cursor:'CURSEUR'};
+let traceId=null,lastSequence=-1,historyIncomplete=false,webCursorActive=false,webCursorIndex=-1;
+const labels={wait:'ATTENTE',record:'ENREGISTREMENT',cursor:'CURSEUR LCD'};
 function showMessage(message,success=false){const el=$('error');el.textContent=message||'';el.className='notice '+(success?'success':'error');}
-async function sendCommand(action,extra={},refreshState=true){
+function updateNotice(){
+  if(historyIncomplete)showMessage('Historique incomplet : les points perdus ne sont plus dans le tampon de l’ESP32.');
+  else if(commandMessage)showMessage(commandMessage,true);
+  else showMessage('',true);
+}
+async function sendCommand(action,extra={}){
   commandMessage='';showMessage('Envoi de la commande…',true);
   const query=new URLSearchParams();query.set('action',action);
   Object.keys(extra).forEach(key=>query.set(key,extra[key]));
   try{const response=await fetch('/api/command?'+query.toString(),{method:'POST',cache:'no-store'});
     if(!response.ok){const result=await response.json();throw new Error(result.error||('Commande refusée ('+response.status+')'));}
-    commandMessage='Commande acceptée';showMessage(commandMessage,true);
-    if(refreshState)await refresh();
+    commandMessage='Commande acceptée';await refresh();
   }catch(error){commandMessage=error.message||'Appareil inaccessible';showMessage(commandMessage);}
 }
 async function resetTrace(){if(confirm('Effacer tous les points enregistrés ?'))await sendCommand('reset');}
@@ -214,12 +247,41 @@ async function toggleScaleMode(){
   await sendCommand('set_scale_mode',{mode:state.y_scale_mode==='auto'?'fixed':'auto'});
   settingsEditing=false;
 }
+function updatePointWallTimes(){
+  if(!state||!state.clock_valid)return;
+  const anchorEpoch=Number(state.clock_anchor_epoch_ms),anchorElapsed=Number(state.clock_anchor_elapsed_s);
+  if(!Number.isFinite(anchorEpoch)||!Number.isFinite(anchorElapsed))return;
+  points.forEach(point=>{point[3]=anchorEpoch+(point[1]-anchorElapsed)*1000;});
+}
 async function refresh(){
   if(busy)return;busy=true;
-  try{const response=await fetch('/api/state',{cache:'no-store'});if(!response.ok)throw new Error('Lecture impossible');
-    state=await response.json();points=state.points||[];render();if(!commandMessage)showMessage('',true);
+  try{
+    const query=new URLSearchParams({since:String(lastSequence),limit:'250'});
+    if(traceId)query.set('trace_id',traceId);
+    const response=await fetch('/api/state?'+query.toString(),{cache:'no-store'});
+    if(!response.ok)throw new Error('Lecture impossible');
+    const nextState=await response.json();
+    if(traceId!==nextState.trace_id){
+      traceId=nextState.trace_id;points=[];lastSequence=-1;historyIncomplete=false;webCursorIndex=-1;webCursorActive=false;
+    }
+    if(nextState.gap)historyIncomplete=true;
+    const incoming=nextState.points||[];
+    incoming.forEach(sample=>{
+      const sequence=Number(sample[0]);
+      if(sequence<=lastSequence)return;
+      const breakBefore=lastSequence>=0&&sequence>lastSequence+1;
+      if(breakBefore)historyIncomplete=true;
+      points.push([sequence,Number(sample[1]),Number(sample[2]),sample[3]===null?null:Number(sample[3]),breakBefore]);
+      lastSequence=sequence;
+    });
+    state=nextState;updatePointWallTimes();render();updateNotice();
   }catch(error){if(!commandMessage)showMessage('Connexion à l’appareil interrompue');}
   finally{busy=false;}
+}
+function setBrowserCursor(index){
+  if(!points.length)return;
+  webCursorIndex=Math.max(0,Math.min(points.length-1,index));
+  render();
 }
 function render(){
   if(!state)return;
@@ -230,31 +292,59 @@ function render(){
   $('voltage').textContent=Number.isFinite(voltage)?voltage.toFixed(2)+' V':'— V';
   $('current').textContent=Number.isFinite(current)?current.toFixed(1)+' mA':'— mA';
   $('power').textContent=Number.isFinite(voltage)&&Number.isFinite(current)?(voltage*current).toFixed(1)+' mW':'— mW';
-  $('count').textContent=points.length+' point'+(points.length>1?'s':'');
-  const mode=state.mode,hasPoints=points.length>0;
-  const recording=mode==='record',inCursor=mode==='cursor';
+  $('count').textContent=points.length.toLocaleString('fr-LU')+' point'+(points.length>1?'s':'');
+  const hasPoints=points.length>0,recording=state.mode==='record',lcdCursor=state.mode==='cursor';
   $('record-toggle').textContent=recording?'Arrêter':'Démarrer';
   $('record-toggle').className='button '+(recording?'danger':'primary');
-  $('record-toggle').disabled=inCursor;
-  $('cursor-toggle').textContent=inCursor?'Quitter le curseur':'Mode curseur';
-  $('cursor-toggle').className='button '+(inCursor?'cursor-exit':'cursor-enter');
-  $('cursor-toggle').disabled=recording||(!inCursor&&!hasPoints);
-  $('previous').disabled=!inCursor||Number(state.cursor_index)<=0;
-  $('next').disabled=!inCursor||Number(state.cursor_index)>=points.length-1;
-  $('reset').disabled=mode==='record'||!hasPoints;
-  const index=state.cursor_index;
-  $('cursor-value').textContent=mode==='cursor'&&index!==null&&points[index]?'Indice du point : '+(index+1):'';
-  const locked=mode!=='wait';
+  $('record-toggle').disabled=lcdCursor;
+  $('cursor-toggle').textContent=webCursorActive?'Quitter le curseur Web':'Curseur Web';
+  $('cursor-toggle').className='button '+(webCursorActive?'cursor-exit':'cursor-enter');
+  $('cursor-toggle').disabled=!hasPoints;
+  $('previous').disabled=!webCursorActive||webCursorIndex<=0;
+  $('next').disabled=!webCursorActive||webCursorIndex>=points.length-1;
+  $('reset').disabled=recording||!hasPoints;
+  if(webCursorActive&&points[webCursorIndex]){
+    const point=points[webCursorIndex],wallTime=point[3]===null?'heure non synchronisée':new Date(point[3]).toLocaleString('fr-LU',{timeZone:'Europe/Luxembourg'});
+    $('cursor-value').textContent='Point '+(Number(point[0])+1)+' · '+point[1].toFixed(2)+' s · '+point[2].toFixed(3)+' V · '+wallTime;
+  }else $('cursor-value').textContent='';
+  const locked=state.mode!=='wait';
   $('scale-toggle').disabled=locked;
   $('scale-toggle').textContent='Échelle Y : '+(state.y_scale_mode==='auto'?'automatique':'fixe');
   $('fixed-bounds').hidden=state.y_scale_mode==='auto';
   $('ymin').disabled=locked||state.y_scale_mode==='auto';$('ymax').disabled=locked||state.y_scale_mode==='auto';
-  document.querySelectorAll('input[name="sample-rate"]').forEach(input=>{
+  document.querySelectorAll('input[name="sample-interval"]').forEach(input=>{
     input.disabled=locked;
-    if(!settingsEditing)input.checked=Number(input.value)===Number(state.sample_rate_hz);
+    if(!settingsEditing)input.checked=Number(input.value)===Number(state.sample_interval_ms);
   });
   if(!settingsEditing)setRangeControls(Number(state.fixed_y_min),Number(state.fixed_y_max));
   drawChart();
+}
+function timestampLabel(elapsedSeconds,includeDate=false){
+  if(!state||!state.clock_valid)return '—';
+  const epoch=Number(state.clock_anchor_epoch_ms)+(elapsedSeconds-Number(state.clock_anchor_elapsed_s))*1000;
+  if(!Number.isFinite(epoch))return '—';
+  const options=includeDate?{timeZone:'Europe/Luxembourg',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'}:{timeZone:'Europe/Luxembourg',hour:'2-digit',minute:'2-digit',second:'2-digit'};
+  return new Date(epoch).toLocaleString('fr-LU',options);
+}
+function decimatedIndices(areaWidth,xmin,xmax){
+  if(points.length<=areaWidth*2)return points.map((_,i)=>i);
+  const buckets=Array.from({length:areaWidth},()=>null),span=Math.max(1e-9,xmax-xmin);
+  points.forEach((point,index)=>{
+    const bucket=Math.max(0,Math.min(areaWidth-1,Math.floor((point[1]-xmin)/span*areaWidth)));
+    let entry=buckets[bucket];
+    if(!entry)entry=buckets[bucket]={first:index,last:index,min:index,max:index,minY:point[2],maxY:point[2],breaks:[]};
+    entry.last=index;
+    if(point[2]<entry.minY){entry.minY=point[2];entry.min=index;}
+    if(point[2]>entry.maxY){entry.maxY=point[2];entry.max=index;}
+    if(point[4])entry.breaks.push(index);
+  });
+  const indices=[];
+  buckets.forEach(entry=>{
+    if(!entry)return;
+    const picks=[entry.first,entry.min,entry.max,entry.last,...entry.breaks].sort((a,b)=>a-b);
+    picks.forEach(index=>{if(indices[indices.length-1]!==index)indices.push(index);});
+  });
+  return indices;
 }
 function getChart(){
   const rect=canvas.getBoundingClientRect(),dpr=window.devicePixelRatio||1;
@@ -263,58 +353,83 @@ function getChart(){
     canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);
   }
   ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,width,height);
-  const area={left:48,right:width-14,top:14,bottom:height-32};
-  let xs=points.map(p=>Number(p[0]));
-  let xmin=xs.length?Math.min(...xs):0,xmax=xs.length?Math.max(xmin+1,Math.max(...xs)):1;
-  let ymin=Number(state.y_min),ymax=Number(state.y_max);
+  const area={left:54,right:width-14,top:38,bottom:height-58};
+  let xmin=points.length?points[0][1]:0,xmax=points.length?points[points.length-1][1]:1;
+  if(xmax<=xmin)xmax=xmin+1;
+  let ymin=Number(state&&state.y_min),ymax=Number(state&&state.y_max);
+  if(state&&state.y_scale_mode==='auto'&&points.length){
+    ymin=Infinity;ymax=-Infinity;
+    points.forEach(point=>{ymin=Math.min(ymin,point[2]);ymax=Math.max(ymax,point[2]);});
+    if(ymax<=ymin){ymin-=0.1;ymax+=0.1;}
+    else{const margin=(ymax-ymin)*0.05;ymin=Math.max(0,ymin-margin);ymax+=margin;}
+  }
   if(!Number.isFinite(ymin)||!Number.isFinite(ymax)||ymax<=ymin){ymin=0;ymax=32;}
-  if(xmax===xmin){xmin-=.5;xmax+=.5;}if(ymax===ymin){ymin-=Math.max(.05,Math.abs(ymin)*.03);ymax+=Math.max(.05,Math.abs(ymax)*.03);}
   const xmap=x=>area.left+(x-xmin)/(xmax-xmin)*(area.right-area.left);
   const ymap=y=>area.bottom-(y-ymin)/(ymax-ymin)*(area.bottom-area.top);
   ctx.strokeStyle='#344656';ctx.lineWidth=1;ctx.fillStyle='#a8bac8';ctx.font='12px system-ui';
-  for(let i=0;i<5;i++){const y=area.top+i*(area.bottom-area.top)/4;ctx.beginPath();ctx.moveTo(area.left,y);ctx.lineTo(area.right,y);ctx.stroke();ctx.fillText((ymax-i*(ymax-ymin)/4).toFixed(2)+' V',2,y+4);}
+  for(let i=0;i<5;i++){
+    const y=area.top+i*(area.bottom-area.top)/4;
+    ctx.beginPath();ctx.moveTo(area.left,y);ctx.lineTo(area.right,y);ctx.stroke();
+    ctx.fillText((ymax-i*(ymax-ymin)/4).toFixed(2)+' V',2,y+4);
+  }
   ctx.beginPath();ctx.moveTo(area.left,area.top);ctx.lineTo(area.left,area.bottom);ctx.lineTo(area.right,area.bottom);ctx.stroke();
-  ctx.fillText(xmin.toFixed(2)+' s',area.left,area.bottom+20);const xmaxText=xmax.toFixed(2)+' s';ctx.fillText(xmaxText,Math.max(area.left,area.right-ctx.measureText(xmaxText).width),area.bottom+20);
+  ctx.fillStyle='#a8bac8';ctx.textAlign='left';ctx.fillText('Temps écoulé',area.left,15);
+  ctx.fillText('Heure réelle (Europe/Luxembourg)',area.left,height-7);
+  for(let i=0;i<5;i++){
+    const elapsed=xmin+(xmax-xmin)*i/4,x=xmap(elapsed);
+    ctx.textAlign=i===0?'left':i===4?'right':'center';
+    ctx.fillText(elapsed.toFixed(2)+' s',x,31);
+    ctx.fillText(timestampLabel(elapsed),x,area.bottom+20);
+  }
   if(points.length){
     ctx.strokeStyle='#68b9ff';ctx.lineWidth=2;ctx.beginPath();
-    points.forEach((point,i)=>{const x=xmap(Number(point[0])),y=ymap(Number(point[1]));if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();
-    points.forEach((point,i)=>{ctx.fillStyle=state.mode==='cursor'&&i===state.cursor_index?'#71e0a1':'#68b9ff';ctx.beginPath();ctx.arc(xmap(Number(point[0])),ymap(Number(point[1])),state.mode==='cursor'&&i===state.cursor_index?5:2,0,Math.PI*2);ctx.fill();});
-    if(state.mode==='cursor'&&points[state.cursor_index]){
-      const selected=points[state.cursor_index],pointX=xmap(Number(selected[0])),pointY=ymap(Number(selected[1]));
-      const tipWidth=112,tipHeight=46;
-      let tipX=pointX+12;if(tipX+tipWidth>area.right)tipX=pointX-tipWidth-12;
+    decimatedIndices(Math.max(1,Math.floor(area.right-area.left)),xmin,xmax).forEach((index,position)=>{
+      const point=points[index],x=xmap(point[1]),y=ymap(point[2]);
+      if(position===0||point[4])ctx.moveTo(x,y);else ctx.lineTo(x,y);
+    });ctx.stroke();
+    if(webCursorActive&&points[webCursorIndex]){
+      const selected=points[webCursorIndex],px=xmap(selected[1]),py=ymap(selected[2]);
+      ctx.fillStyle='#71e0a1';ctx.beginPath();ctx.arc(px,py,5,0,Math.PI*2);ctx.fill();
+      const tipWidth=142,tipHeight=48;let tipX=px+12;if(tipX+tipWidth>area.right)tipX=px-tipWidth-12;
       tipX=Math.max(area.left+3,Math.min(area.right-tipWidth-3,tipX));
-      const tipY=Math.max(area.top+3,Math.min(area.bottom-tipHeight-3,pointY-tipHeight/2));
+      const tipY=Math.max(area.top+3,Math.min(area.bottom-tipHeight-3,py-tipHeight/2));
       ctx.save();ctx.fillStyle='rgba(16,25,35,.96)';ctx.strokeStyle='#71e0a1';ctx.lineWidth=1;
       ctx.fillRect(tipX,tipY,tipWidth,tipHeight);ctx.strokeRect(tipX,tipY,tipWidth,tipHeight);
       ctx.fillStyle='#b4ffcf';ctx.font='12px system-ui';ctx.textAlign='left';ctx.textBaseline='top';
-      ctx.fillText('t: '+Number(selected[0]).toFixed(2)+' s',tipX+8,tipY+7);
-      ctx.fillText('y: '+Number(selected[1]).toFixed(2)+' V',tipX+8,tipY+25);ctx.restore();
+      ctx.fillText('t: '+selected[1].toFixed(2)+' s',tipX+8,tipY+7);
+      ctx.fillText('y: '+selected[2].toFixed(3)+' V',tipX+8,tipY+25);ctx.restore();
     }
-    chart={area,xmap,ymap};
+    chart={area,xmap,ymap,xmin,xmax};
   }else{
     chart=null;ctx.fillStyle='#a8bac8';ctx.textAlign='center';ctx.fillText('Aucune mesure enregistrée',width/2,(area.top+area.bottom)/2);ctx.textAlign='start';
   }
 }
 function drawChart(){getChart();}
+function nearestPointIndex(x,y){
+  const elapsed=chart.xmin+(x-chart.area.left)/(chart.area.right-chart.area.left)*(chart.xmax-chart.xmin);
+  let low=0,high=points.length;
+  while(low<high){const middle=(low+high)>>1;if(points[middle][1]<elapsed)low=middle+1;else high=middle;}
+  const samplesPerPixel=Math.max(1,points.length/(chart.area.right-chart.area.left));
+  const radius=Math.ceil(samplesPerPixel*2)+2,start=Math.max(0,low-radius),end=Math.min(points.length-1,low+radius);
+  let best=start,bestDistance=Infinity;
+  for(let i=start;i<=end;i++){
+    const dx=chart.xmap(points[i][1])-x,dy=chart.ymap(points[i][2])-y,distance=dx*dx+dy*dy;
+    if(distance<bestDistance){bestDistance=distance;best=i;}
+  }
+  return best;
+}
 canvas.addEventListener('pointerup',event=>{
-  if(!state||state.mode!=='cursor'||!chart||!points.length)return;
-  const rect=canvas.getBoundingClientRect(),x=event.clientX-rect.left,y=event.clientY-rect.top;
-  let best=0,bestDistance=Infinity;
-  points.forEach((point,i)=>{const dx=chart.xmap(Number(point[0]))-x,dy=chart.ymap(Number(point[1]))-y,d=dx*dx+dy*dy;if(d<bestDistance){bestDistance=d;best=i;}});
-  sendCommand('cursor_set',{index:best});
+  if(!webCursorActive||!chart||!points.length)return;
+  const rect=canvas.getBoundingClientRect();
+  setBrowserCursor(nearestPointIndex(event.clientX-rect.left,event.clientY-rect.top));
 });
+function stepBrowserCursor(delta){if(webCursorActive)setBrowserCursor(webCursorIndex+delta);}
 function bindRepeatButton(id,delta){
   const button=$(id);let holdTimer=null,repeatTimer=null,pressed=false,longPress=false;
   const stopRepeating=()=>{pressed=false;if(holdTimer!==null)clearTimeout(holdTimer);if(repeatTimer!==null)clearTimeout(repeatTimer);holdTimer=null;repeatTimer=null;};
-  const repeatStep=async()=>{
-    if(!pressed)return;
-    await sendCommand('cursor_step',{delta},false);
-    if(pressed)repeatTimer=setTimeout(repeatStep,130);
-  };
+  const repeatStep=()=>{if(!pressed)return;stepBrowserCursor(delta);if(pressed)repeatTimer=setTimeout(repeatStep,130);};
   button.addEventListener('pointerdown',event=>{
-    if(event.button!==0)return;
-    pressed=true;longPress=false;
+    if(event.button!==0)return;pressed=true;longPress=false;
     if(button.setPointerCapture)button.setPointerCapture(event.pointerId);
     holdTimer=setTimeout(()=>{holdTimer=null;longPress=true;repeatStep();},380);
   });
@@ -322,7 +437,7 @@ function bindRepeatButton(id,delta){
   button.addEventListener('pointercancel',()=>{stopRepeating();longPress=false;});
   button.addEventListener('click',event=>{
     if(longPress&&event.detail>0){event.preventDefault();longPress=false;return;}
-    longPress=false;sendCommand('cursor_step',{delta});
+    longPress=false;stepBrowserCursor(delta);
   });
   button.addEventListener('contextmenu',event=>event.preventDefault());
 }
@@ -333,10 +448,14 @@ $('ymax').addEventListener('input',()=>{settingsEditing=true;syncRangeControls('
 $('ymin').addEventListener('change',saveYAxisRange);$('ymax').addEventListener('change',saveYAxisRange);
 $('scale-toggle').addEventListener('click',toggleScaleMode);
 $('record-toggle').addEventListener('click',()=>sendCommand(state&&state.mode==='record'?'record_stop':'record_start'));
-$('cursor-toggle').addEventListener('click',()=>sendCommand(state&&state.mode==='cursor'?'cursor_exit':'cursor_enter'));
+$('cursor-toggle').addEventListener('click',()=>{
+  webCursorActive=!webCursorActive;
+  if(webCursorActive&&points.length)webCursorIndex=points.length-1;
+  render();
+});
 $('reset').addEventListener('click',resetTrace);
-document.querySelectorAll('input[name="sample-rate"]').forEach(input=>input.addEventListener('change',async()=>{
-  settingsEditing=true;await sendCommand('set_sampling_rate',{hz:input.value});settingsEditing=false;
+document.querySelectorAll('input[name="sample-interval"]').forEach(input=>input.addEventListener('change',async()=>{
+  settingsEditing=true;await sendCommand('set_sampling_interval',{ms:input.value});settingsEditing=false;
 }));
 refresh();setInterval(refresh,500);
 </script>
@@ -357,6 +476,124 @@ String modeName()
     }
 }
 
+uint64_t oldestSampleSequence()
+{
+    return acquisitionTotalSamples > AcquisitionHistoryCapacity
+               ? acquisitionTotalSamples - AcquisitionHistoryCapacity
+               : 0;
+}
+
+bool readSample(uint64_t sequence, uint64_t &elapsedUs, uint16_t &millivolts)
+{
+    if (sequence < oldestSampleSequence() || sequence >= acquisitionTotalSamples)
+    {
+        return false;
+    }
+    const uint64_t slot = sequence % AcquisitionHistoryCapacity;
+    elapsedUs = acquisitionElapsedUs[slot];
+    millivolts = acquisitionMillivolts[slot];
+    return true;
+}
+
+bool wallTimeForElapsed(uint64_t elapsedUs, int64_t &epochMilliseconds)
+{
+    if (!captureClockValid)
+    {
+        return false;
+    }
+    const int64_t elapsedDeltaUs = static_cast<int64_t>(elapsedUs) - static_cast<int64_t>(captureClockAnchorElapsedUs);
+    epochMilliseconds = captureClockAnchorEpochMs + elapsedDeltaUs / 1000;
+    return true;
+}
+
+bool currentEpochMilliseconds(int64_t &epochMilliseconds)
+{
+    timeval now{};
+    gettimeofday(&now, nullptr);
+    if (now.tv_sec < 1704067200) // 2024-01-01: refuse the unsynchronized 1970 clock.
+    {
+        return false;
+    }
+    epochMilliseconds = static_cast<int64_t>(now.tv_sec) * 1000 + now.tv_usec / 1000;
+    return true;
+}
+
+void setCaptureClockAnchor(uint64_t elapsedUs)
+{
+    int64_t epochMilliseconds = 0;
+    if (!currentEpochMilliseconds(epochMilliseconds))
+    {
+        captureClockValid = false;
+        return;
+    }
+    captureClockAnchorEpochMs = epochMilliseconds;
+    captureClockAnchorElapsedUs = elapsedUs;
+    captureClockValid = true;
+}
+
+void updateClockSynchronization()
+{
+    if (ntpClockValid || !networkAvailable)
+    {
+        return;
+    }
+    int64_t epochMilliseconds = 0;
+    if (!currentEpochMilliseconds(epochMilliseconds))
+    {
+        return;
+    }
+
+    ntpClockValid = true;
+    if (acquisitionTotalSamples > 0)
+    {
+        const uint64_t elapsedUs = esp_timer_get_time() - recordStartUs;
+        setCaptureClockAnchor(elapsedUs);
+        Serial.println("NTP clock became valid; current acquisition timestamps are now available");
+    }
+}
+
+void clearAcquisitionHistory()
+{
+    acquisitionTotalSamples = 0;
+    captureClockValid = false;
+    ++activeTraceId;
+}
+
+void appendAcquisitionSample(uint64_t elapsedUs, float voltage)
+{
+    const uint64_t slot = acquisitionTotalSamples % AcquisitionHistoryCapacity;
+    acquisitionElapsedUs[slot] = elapsedUs;
+    const long millivolts = lroundf(voltage * 1000.0f);
+    acquisitionMillivolts[slot] = static_cast<uint16_t>(constrain(millivolts, 0L, 65535L));
+    ++acquisitionTotalSamples;
+}
+
+bool isAllowedSamplingInterval(uint32_t intervalMs)
+{
+    for (uint32_t allowed : AllowedSamplingIntervalsMs)
+    {
+        if (intervalMs == allowed)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+String unsigned64ToString(uint64_t value)
+{
+    char buffer[21];
+    snprintf(buffer, sizeof(buffer), "%llu", static_cast<unsigned long long>(value));
+    return String(buffer);
+}
+
+String traceIdToString()
+{
+    char buffer[17];
+    snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(activeTraceId));
+    return String(buffer);
+}
+
 void setStatusLine(const char *status)
 {
     mylcd.setFont(Terminal6x8);
@@ -370,15 +607,33 @@ void drawWebAccessInfo()
     mylcd.setBackgroundColor(COLOR_BLACK);
     mylcd.setFont(Terminal6x8);
     mylcd.drawText(0, y, String("http://") + WiFi.localIP().toString(), COLOR_LIGHTCYAN);
+    waitDisplayInitialized = false;
 }
 
-void drawWaitMeasurement()
+void drawWaitMeasurement(bool force = false)
 {
+    if (webAddressVisible)
+    {
+        return;
+    }
     const int y = LargScreen - 16;
-    mylcd.fillRectangle(0, y, HautScreen, LargScreen, COLOR_BLACK);
-    mylcd.setBackgroundColor(COLOR_WHITE);
-    mylcd.setFont(Terminal11x16);
-    mylcd.drawText(0, y, String(busvoltage) + " V " + String(current_mA) + " mA ", COLOR_NAVY);
+    char valueText[32];
+    snprintf(valueText, sizeof(valueText), "%6.2f V %7.1f mA", busvoltage, current_mA);
+    const String formatted(valueText);
+
+    if (!waitDisplayInitialized)
+    {
+        mylcd.fillRectangle(0, y, HautScreen, LargScreen, COLOR_WHITE);
+        waitDisplayInitialized = true;
+        lastWaitDisplayText = "";
+    }
+    if (force || formatted != lastWaitDisplayText)
+    {
+        mylcd.setBackgroundColor(COLOR_WHITE);
+        mylcd.setFont(Terminal11x16);
+        mylcd.drawText(0, y, formatted, COLOR_NAVY);
+        lastWaitDisplayText = formatted;
+    }
     mylcd.setBackgroundColor(COLOR_BLACK);
     mylcd.setFont(Terminal6x8);
 }
@@ -442,6 +697,63 @@ void applyYAxisSettings()
     }
 }
 
+void rebuildLcdWindow(uint64_t firstSequence)
+{
+    const uint64_t oldest = oldestSampleSequence();
+    const uint64_t total = acquisitionTotalSamples;
+    if (total == 0)
+    {
+        MonAxe.ClearLine1();
+        MonAxe.NbVal1 = 0;
+        MonAxe.LastNbVal1 = 0;
+        lcdWindowFirstSequence = 0;
+        refreshScope();
+        return;
+    }
+
+    if (firstSequence < oldest)
+    {
+        firstSequence = oldest;
+    }
+    const uint64_t lastFullWindowStart = total > NBValMAXLine ? total - NBValMAXLine : oldest;
+    if (firstSequence > lastFullWindowStart)
+    {
+        firstSequence = lastFullWindowStart;
+    }
+
+    MonAxe.ClearLine1();
+    MonAxe.NbVal1 = 0;
+    MonAxe.LastNbVal1 = 0;
+    lcdWindowFirstSequence = firstSequence;
+    const uint64_t endSequence = min(total, firstSequence + NBValMAXLine);
+    for (uint64_t sequence = firstSequence; sequence < endSequence; ++sequence)
+    {
+        uint64_t elapsedUs = 0;
+        uint16_t millivolts = 0;
+        if (!readSample(sequence, elapsedUs, millivolts))
+        {
+            continue;
+        }
+        MonAxe.AddPlot1(static_cast<float>(elapsedUs) / 1000000.0f,
+                        static_cast<float>(millivolts) / 1000.0f);
+    }
+    applyYAxisSettings();
+    refreshScope();
+}
+
+void redrawLcdCursor()
+{
+    if (cursorSequence < lcdWindowFirstSequence || MonAxe.NbVal1 <= 0)
+    {
+        return;
+    }
+    cursorIndex = static_cast<int>(cursorSequence - lcdWindowFirstSequence);
+    if (cursorIndex >= 0 && cursorIndex < MonAxe.NbVal1)
+    {
+        MonAxe.drawCursor(cursorIndex, COLOR_LIGHTGREEN);
+    }
+}
+
 void clearTrace()
 {
     if (runtimeMode == RuntimeMode::Cursor && cursorIndex >= 0 && cursorIndex < MonAxe.NbVal1)
@@ -450,14 +762,17 @@ void clearTrace()
     }
     runtimeMode = RuntimeMode::Wait;
     cursorIndex = -1;
+    cursorSequence = 0;
     BoutonMoins.FlagLongPressRafale = false;
+    clearAcquisitionHistory();
     MonAxe.NbVal1 = 0;
     indiceLecture = 0;
     Flag_efface_record_qd_enreg = false;
     applyYAxisSettings();
     refreshScope();
     timer_measure.Init(200);
-    setStatusLine("Wait for Press");
+    timer_wait_display.Reset();
+    drawWaitMeasurement(true);
 }
 
 bool startRecording()
@@ -476,11 +791,18 @@ bool startRecording()
         Flag_efface_record_qd_enreg = false;
     }
 
+    clearAcquisitionHistory();
     applyYAxisSettings();
-    recordStartMillis = millis();
+    recordStartUs = static_cast<uint64_t>(esp_timer_get_time());
+    captureClockValid = false;
+    if (ntpClockValid)
+    {
+        setCaptureClockAnchor(0);
+    }
     busvoltage = Sensor_ina219.getBusVoltage_V();
     current_mA = Sensor_ina219.getCurrent_mA();
     MonAxe.AddPlot1(0.0f, busvoltage);
+    appendAcquisitionSample(0, busvoltage);
     if (autoScaleYEnabled)
     {
         applyYAxisSettings();
@@ -488,9 +810,10 @@ bool startRecording()
     refreshScope();
     runtimeMode = RuntimeMode::Record;
     mylcd.fillRectangle(0, LargScreen - 16, HautScreen, LargScreen, COLOR_BLACK);
+    waitDisplayInitialized = false;
     setStatusLine("Record");
     Serial.println("Mode RECORD");
-    timer_measure.Init(1000 / samplingRateHz);
+    timer_measure.Init(samplingIntervalMs);
     timer_measure.Reset();
     mylcd.setBackgroundColor(COLOR_BLACK);
     led_record.Reset();
@@ -509,7 +832,8 @@ bool stopRecording()
     led_record.Stop();
     Flag_efface_record_qd_enreg = true;
     timer_measure.Init(200);
-    setStatusLine("Wait for Press");
+    timer_wait_display.Reset();
+    drawWaitMeasurement(true);
     Serial.println("Mode WAIT");
     return true;
 }
@@ -520,16 +844,20 @@ bool enterCursorMode()
     {
         stopRecording();
     }
-    if (runtimeMode != RuntimeMode::Wait || MonAxe.NbVal1 <= 0)
+    if (runtimeMode != RuntimeMode::Wait || acquisitionTotalSamples == 0)
     {
         return false;
     }
 
     runtimeMode = RuntimeMode::Cursor;
-    cursorIndex = MonAxe.NbVal1 - 1;
+    cursorSequence = acquisitionTotalSamples - 1;
+    lcdWindowFirstSequence = max(oldestSampleSequence(),
+                                 acquisitionTotalSamples > NBValMAXLine
+                                     ? acquisitionTotalSamples - NBValMAXLine
+                                     : oldestSampleSequence());
     BoutonMoins.FlagLongPressRafale = true;
-    refreshScope();
-    MonAxe.drawCursor(cursorIndex, COLOR_LIGHTGREEN);
+    rebuildLcdWindow(lcdWindowFirstSequence);
+    redrawLcdCursor();
     setStatusLine("CURSOR");
     Serial.println("Mode CURSOR");
     return true;
@@ -550,29 +878,57 @@ bool exitCursorMode()
     cursorIndex = -1;
     BoutonMoins.FlagLongPressRafale = false;
     refreshScope();
-    setStatusLine("Wait for Press");
+    drawWaitMeasurement(true);
     Serial.println("Mode Back WAIT");
     return true;
 }
 
-bool setCursor(int newIndex)
+bool moveLcdCursor(int delta)
 {
-    if (runtimeMode != RuntimeMode::Cursor || MonAxe.NbVal1 <= 0)
+    if (runtimeMode != RuntimeMode::Cursor || MonAxe.NbVal1 <= 0 || (delta != -1 && delta != 1))
     {
         return false;
     }
 
-    newIndex = constrain(newIndex, 0, MonAxe.NbVal1 - 1);
-    if (newIndex == cursorIndex)
+    const uint64_t oldest = oldestSampleSequence();
+    const uint64_t newest = acquisitionTotalSamples - 1;
+    uint64_t nextSequence = cursorSequence;
+    if (delta < 0)
     {
+        if (nextSequence == oldest)
+        {
+            return true;
+        }
+        --nextSequence;
+    }
+    else
+    {
+        if (nextSequence == newest)
+        {
+            return true;
+        }
+        ++nextSequence;
+    }
+
+    const uint64_t windowEnd = lcdWindowFirstSequence + static_cast<uint64_t>(MonAxe.NbVal1);
+    if (nextSequence < lcdWindowFirstSequence || nextSequence >= windowEnd)
+    {
+        const uint64_t newWindowStart = delta < 0
+                                            ? max(oldest, lcdWindowFirstSequence - 1)
+                                            : lcdWindowFirstSequence + 1;
+        cursorSequence = nextSequence;
+        rebuildLcdWindow(newWindowStart);
+        redrawLcdCursor();
         return true;
     }
+
     if (cursorIndex >= 0 && cursorIndex < MonAxe.NbVal1)
     {
         MonAxe.drawCursor(cursorIndex, COLOR_BLACK);
     }
     MonAxe.drawLine1(COLOR_LIGHTBLUE);
-    cursorIndex = newIndex;
+    cursorSequence = nextSequence;
+    cursorIndex = static_cast<int>(cursorSequence - lcdWindowFirstSequence);
     MonAxe.drawCursor(cursorIndex, COLOR_LIGHTGREEN);
     return true;
 }
@@ -582,33 +938,86 @@ String jsonNumber(float value, unsigned int decimals)
     return isfinite(value) ? String(value, decimals) : String("null");
 }
 
+String jsonNumber(double value, unsigned int decimals)
+{
+    return isfinite(value) ? String(value, decimals) : String("null");
+}
+
+String signed64ToString(int64_t value)
+{
+    char buffer[24];
+    snprintf(buffer, sizeof(buffer), "%lld", static_cast<long long>(value));
+    return String(buffer);
+}
+
 void sendState()
 {
+    const String currentTraceId = traceIdToString();
+    uint64_t requestedStart = 0;
+    const String clientTraceId = wifiManager.server.arg("trace_id");
+    if (clientTraceId == currentTraceId && wifiManager.server.hasArg("since"))
+    {
+        const long long afterSequence = strtoll(wifiManager.server.arg("since").c_str(), nullptr, 10);
+        if (afterSequence >= 0)
+        {
+            requestedStart = static_cast<uint64_t>(afterSequence) + 1;
+        }
+    }
+
+    const uint64_t oldest = oldestSampleSequence();
+    const bool gap = requestedStart < oldest;
+    uint64_t firstSequence = requestedStart < oldest ? oldest : requestedStart;
+    if (firstSequence > acquisitionTotalSamples)
+    {
+        firstSequence = acquisitionTotalSamples;
+    }
+    int requestedLimit = wifiManager.server.hasArg("limit") ? wifiManager.server.arg("limit").toInt() : 250;
+    requestedLimit = constrain(requestedLimit, 1, 250);
+    const uint64_t sampleCount = min(static_cast<uint64_t>(requestedLimit),
+                                     acquisitionTotalSamples - firstSequence);
+
     String json;
-    json.reserve(256 + MonAxe.NbVal1 * 32);
+    json.reserve(512 + sampleCount * 80);
     json = "{\"mode\":\"" + modeName() + "\",\"voltage\":" + jsonNumber(busvoltage, 3) +
-           ",\"current_mA\":" + jsonNumber(current_mA, 2) + ",\"cursor_index\":";
-    json += runtimeMode == RuntimeMode::Cursor ? String(cursorIndex) : String("null");
+           ",\"current_mA\":" + jsonNumber(current_mA, 2) + ",\"trace_id\":\"" + currentTraceId + "\"";
+    json += ",\"gap\":" + String(gap ? "true" : "false");
+    json += ",\"first_sequence\":" + unsigned64ToString(firstSequence);
+    json += ",\"oldest_sequence\":" + unsigned64ToString(oldest);
+    json += ",\"total_samples\":" + unsigned64ToString(acquisitionTotalSamples);
     json += ",\"y_min\":" + jsonNumber(MonAxe.GetY1Min(), 2);
     json += ",\"y_max\":" + jsonNumber(MonAxe.GetY1Max(), 2);
     json += ",\"fixed_y_min\":" + jsonNumber(fixedYMin, 1);
     json += ",\"fixed_y_max\":" + jsonNumber(fixedYMax, 1);
     json += String(",\"y_scale_mode\":\"") + (autoScaleYEnabled ? "auto" : "fixed") + "\"";
-    json += ",\"sample_rate_hz\":" + String(samplingRateHz);
+    json += ",\"sample_interval_ms\":" + String(samplingIntervalMs);
     json += ",\"max_sensor_voltage\":" + jsonNumber(ValMaxVoltmetre, 1);
+    json += String(",\"clock_valid\":") + (captureClockValid ? "true" : "false");
+    json += ",\"clock_anchor_epoch_ms\":" +
+            (captureClockValid ? signed64ToString(captureClockAnchorEpochMs) : String("null"));
+    json += ",\"clock_anchor_elapsed_s\":" +
+            (captureClockValid ? jsonNumber(static_cast<double>(captureClockAnchorElapsedUs) / 1000000.0, 6)
+                                : String("null"));
     json += ",\"points\":[";
-    for (int i = 0; i < MonAxe.NbVal1; ++i)
+    for (uint64_t offset = 0; offset < sampleCount; ++offset)
     {
-        if (i > 0)
+        if (offset > 0)
         {
             json += ',';
         }
-        const float timeSeconds = float(MonAxe.Line1[i][0]) * pow(10.0f, MonAxe.ExposantX);
-        const float voltage = float(MonAxe.Line1[i][1]) * pow(10.0f, MonAxe.ExposantY1);
+        const uint64_t sequence = firstSequence + offset;
+        const uint64_t slot = sequence % AcquisitionHistoryCapacity;
+        const uint64_t elapsedUs = acquisitionElapsedUs[slot];
+        const double timeSeconds = static_cast<double>(elapsedUs) / 1000000.0;
+        const double voltage = static_cast<double>(acquisitionMillivolts[slot]) / 1000.0;
+        int64_t epochMilliseconds = 0;
         json += '[';
+        json += unsigned64ToString(sequence);
+        json += ',';
         json += jsonNumber(timeSeconds, 2);
         json += ',';
         json += jsonNumber(voltage, 3);
+        json += ',';
+        json += wallTimeForElapsed(elapsedUs, epochMilliseconds) ? signed64ToString(epochMilliseconds) : String("null");
         json += ']';
     }
     json += "]}";
@@ -634,39 +1043,6 @@ void handleWebCommand()
     else if (action == "record_stop")
     {
         accepted = stopRecording();
-    }
-    else if (action == "cursor_enter")
-    {
-        accepted = enterCursorMode();
-    }
-    else if (action == "cursor_exit")
-    {
-        accepted = exitCursorMode();
-    }
-    else if (action == "cursor_set")
-    {
-        if (!wifiManager.server.hasArg("index"))
-        {
-            sendCommandError(400, "index manquant");
-            return;
-        }
-        const int index = wifiManager.server.arg("index").toInt();
-        if (index < 0 || index >= MonAxe.NbVal1)
-        {
-            sendCommandError(400, "index hors limites");
-            return;
-        }
-        accepted = setCursor(index);
-    }
-    else if (action == "cursor_step")
-    {
-        const int delta = wifiManager.server.arg("delta").toInt();
-        if (delta != -1 && delta != 1)
-        {
-            sendCommandError(400, "delta doit valoir -1 ou 1");
-            return;
-        }
-        accepted = setCursor(cursorIndex + delta);
     }
     else if (action == "set_scale_mode")
     {
@@ -719,20 +1095,20 @@ void handleWebCommand()
         refreshScope();
         accepted = true;
     }
-    else if (action == "set_sampling_rate")
+    else if (action == "set_sampling_interval")
     {
         if (runtimeMode != RuntimeMode::Wait)
         {
             sendCommandError(409, "fréquence réglable en attente uniquement");
             return;
         }
-        const int requestedRate = wifiManager.server.arg("hz").toInt();
-        if (requestedRate != 1 && requestedRate != 2 && requestedRate != 5 && requestedRate != 10)
+        const uint32_t requestedInterval = static_cast<uint32_t>(strtoul(wifiManager.server.arg("ms").c_str(), nullptr, 10));
+        if (!isAllowedSamplingInterval(requestedInterval))
         {
-            sendCommandError(400, "fréquence invalide");
+            sendCommandError(400, "période d’échantillonnage invalide");
             return;
         }
-        samplingRateHz = requestedRate;
+        samplingIntervalMs = requestedInterval;
         accepted = true;
     }
     else if (action == "reset")
@@ -757,6 +1133,16 @@ void handleWebCommand()
         return;
     }
     wifiManager.server.send(200, "application/json", "{\"ok\":true}");
+}
+
+bool waitForStoredWifi(uint32_t timeoutMs)
+{
+    const uint32_t startMs = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - startMs < timeoutMs)
+    {
+        delay(100);
+    }
+    return WiFi.status() == WL_CONNECTED;
 }
 
 void startWebServer()
@@ -797,9 +1183,11 @@ void drawWifiConfigScreen()
     mylcd.drawText(0, 152, "apres validation.", COLOR_GREENYELLOW);
 }
 
-void initOTA(bool forceWifiConfig)
+bool initOTA(bool forceWifiConfig)
 {
     drawWifiStatus("WiFi: lecture configuration");
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(false);
     wifiManager.Init(0);
 
     if (forceWifiConfig)
@@ -809,14 +1197,21 @@ void initOTA(bool forceWifiConfig)
         wifiManager.setupWiFi(); // Le portail redémarre l'ESP32 après sauvegarde.
     }
 
-    drawWifiStatus("WiFi: connexion en cours");
-    if (!wifiManager.TryConnection())
+    drawWifiStatus("WiFi: connexion (10 s max)");
+    if (!waitForStoredWifi(10000))
     {
-        Serial.println("Wi-Fi unavailable; opening Gup-Config portal");
-        drawWifiConfigScreen();
-        wifiManager.setupWiFi(); // Le portail redémarre l'ESP32 après sauvegarde.
+        Serial.println("Wi-Fi unavailable after 10 seconds; continuing offline until next reboot");
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect(true, false);
+        WiFi.mode(WIFI_OFF);
+        drawWifiStatus("WiFi absent; mode autonome");
+        networkAvailable = false;
+        ntpClockValid = false;
+        delay(800);
+        return false;
     }
 
+    networkAvailable = true;
     WiFi.setAutoReconnect(true);
     ArduinoOTA.setHostname(OtaHostname);
 
@@ -836,7 +1231,22 @@ void initOTA(bool forceWifiConfig)
     ArduinoOTA.begin();
     Serial.printf("OTA ready: %s.local (%s)\n", OtaHostname, WiFi.localIP().toString().c_str());
     drawWifiStatus(String("WiFi OK IP ") + WiFi.localIP().toString());
-    delay(1000);
+
+    drawWifiStatus("Heure: synchronisation NTP");
+    networkClock.Init();
+    ntpClockValid = networkClock.GetCurrentTime(20);
+    if (ntpClockValid)
+    {
+        drawWifiStatus("Heure synchronisee");
+        Serial.println("NTP time synchronized");
+    }
+    else
+    {
+        drawWifiStatus("NTP absent; heure relative");
+        Serial.println("NTP synchronization timed out; continuing with elapsed time only");
+    }
+    delay(800);
+    return true;
 }
 
 inline void handleOTA()
@@ -852,6 +1262,7 @@ void setup()
     Serial.begin(115200);
     delay(500);
     Serial.println("--- GUP SYSTEM READY ---");
+    activeTraceId = (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
 
     //--- init LCD ---
 
@@ -869,13 +1280,14 @@ void setup()
 
     // parametres de frequences
     // entre deux mesures
-    timer_measure.Init(100);
+    timer_measure.Init(200);
     // entre deux affichages
     timer_display.Init(1000);
+    timer_wait_display.Init(500);
 
     // Démarre le réseau avant le reste pour garder l'OTA disponible en cas
     // d'erreur d'initialisation d'un périphérique.
-    initOTA(forceWifiConfig);
+    networkAvailable = initOTA(forceWifiConfig);
 
     // Configuration INA219; le serveur web ne dépend pas du moniteur série.
     mylcd.println("Initialisation du INA219...");
@@ -886,7 +1298,10 @@ void setup()
         mylcd.println("Erreur: INA219 introuvable");
         while (1)
         {
-            handleOTA();
+            if (networkAvailable)
+            {
+                handleOTA();
+            }
             delay(10);
         }
     }
@@ -905,15 +1320,23 @@ void setup()
     // Pour plus de précision sur de petits courants (ex: < 400mA), on peut utiliser :
     // ina219.setCalibration_16V_400mA();
 
-    mylcd.drawText(0, LargScreen - 8, "Mode WAIT         ");
     Serial.println("Mode WAIT");
-    startWebServer();
+    drawWaitMeasurement(true);
+    timer_wait_display.Reset();
+    if (networkAvailable)
+    {
+        startWebServer();
+    }
 }
 
 void loop()
 {
-    handleOTA();
-    wifiManager.server.handleClient();
+    if (networkAvailable)
+    {
+        handleOTA();
+        wifiManager.server.handleClient();
+    }
+    updateClockSynchronization();
 
     BoutonStartStop.Surveille();
     BoutonMoins.Surveille();
@@ -932,7 +1355,7 @@ void loop()
         }
         else if (runtimeMode == RuntimeMode::Cursor)
         {
-            setCursor(cursorIndex + 1);
+            moveLcdCursor(1);
         }
         else if (runtimeMode == RuntimeMode::Record)
         {
@@ -948,7 +1371,7 @@ void loop()
     {
         if (runtimeMode == RuntimeMode::Cursor)
         {
-            setCursor(cursorIndex - 1);
+            moveLcdCursor(-1);
         }
         else if (runtimeMode == RuntimeMode::Wait && BoutonMoins.LongPress)
         {
@@ -957,7 +1380,7 @@ void loop()
         }
     }
 
-    const bool shouldShowWebAddress = runtimeMode == RuntimeMode::Wait && BoutonMoins.PositionBouton;
+    const bool shouldShowWebAddress = networkAvailable && runtimeMode == RuntimeMode::Wait && BoutonMoins.PositionBouton;
     if (shouldShowWebAddress != webAddressVisible)
     {
         webAddressVisible = shouldShowWebAddress;
@@ -967,7 +1390,8 @@ void loop()
         }
         else if (runtimeMode == RuntimeMode::Wait)
         {
-            drawWaitMeasurement();
+            timer_wait_display.Reset();
+            drawWaitMeasurement(true);
         }
     }
 
@@ -977,10 +1401,12 @@ void loop()
         {
             timer_measure.Reset();
             indiceLecture++;
-            const float currentTime = float(millis() - recordStartMillis) / 1000.0f;
+            const uint64_t elapsedUs = static_cast<uint64_t>(esp_timer_get_time()) - recordStartUs;
+            const double currentTime = static_cast<double>(elapsedUs) / 1000000.0;
             busvoltage = Sensor_ina219.getBusVoltage_V();
             current_mA = Sensor_ina219.getCurrent_mA();
-            MonAxe.AddPlot1(currentTime, busvoltage);
+            appendAcquisitionSample(elapsedUs, busvoltage);
+            MonAxe.AddPlot1(static_cast<float>(currentTime), busvoltage);
             if (autoScaleYEnabled)
             {
                 applyYAxisSettings();
@@ -990,7 +1416,8 @@ void loop()
             {
                 const float previousTime = float(MonAxe.Line1[MonAxe.NbVal1 - 2][0]) * pow(10.0f, MonAxe.ExposantX);
                 Serial.printf("time %.2f | last time %.2f | delta time %.2f | Value %.2f\n",
-                              currentTime, previousTime, currentTime - previousTime, busvoltage);
+                              static_cast<double>(currentTime), previousTime,
+                              static_cast<double>(currentTime) - previousTime, busvoltage);
             }
             else
             {
@@ -1010,10 +1437,12 @@ void loop()
         timer_measure.Reset();
         busvoltage = Sensor_ina219.getBusVoltage_V();
         current_mA = Sensor_ina219.getCurrent_mA();
-        if (!webAddressVisible)
-        {
-            drawWaitMeasurement();
-        }
+    }
+
+    if (runtimeMode == RuntimeMode::Wait && !webAddressVisible && timer_wait_display.Check())
+    {
+        timer_wait_display.Reset();
+        drawWaitMeasurement();
     }
 
     led_record.Update();
