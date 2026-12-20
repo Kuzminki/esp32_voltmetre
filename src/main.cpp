@@ -40,6 +40,7 @@ TFTGup mylcd = TFTGup(TFT_RST, TFT_RS, TFT_CS, TFT_SDI, TFT_CLK, 200);
 
 int ValMaxAnalogRead = 4095;
 float ValMaxVoltmetre = 32;
+constexpr float MaxYAxisScaleVoltage = 33.0f;
 AxesGup MonAxe(mylcd, 0, 0, HautScreen, LargScreen - 16);
 int indiceLecture = 0;
 
@@ -48,11 +49,13 @@ int indiceLecture = 0;
 
 #include <GupButton.h>
 
-#define PinBoutonSS 33
-#define PinBoutonMoins 25
+#define PinBoutonPlus 33
+#define PinBoutonMoins 27
+#define PinBoutonEnter 25
 
-Bouton BoutonStartStop(PinBoutonSS);
+Bouton BoutonPlus(PinBoutonPlus);
 Bouton BoutonMoins(PinBoutonMoins);
+Bouton BoutonEnter(PinBoutonEnter);
 
 ////////////////////////////////////////
 // Config de la LED en utilisant jled
@@ -103,18 +106,35 @@ enum class BootMode
     SetupWifi
 };
 
+enum class SettingsMenuPage
+{
+    Closed,
+    Main,
+    Acquisition,
+    VoltageBounds,
+    VminValues,
+    VmaxValues
+};
+
 RuntimeMode runtimeMode = RuntimeMode::Wait;
 int cursorIndex = -1;
 uint64_t cursorSequence = 0;
 uint64_t lcdWindowFirstSequence = 0;
 bool webAddressVisible = false;
-bool waitDisplayInitialized = false;
-String lastWaitDisplayText;
+uint32_t webAddressExpiresAtMs = 0;
+bool measurementBannerInitialized = false;
+String lastMeasurementBannerText;
 uint64_t recordStartUs = 0;
-bool autoScaleYEnabled = false;
+bool autoScaleYEnabled = true;
 float fixedYMin = 0.0f;
-float fixedYMax = 32.0f;
+float fixedYMax = 33.0f;
 uint32_t samplingIntervalMs = 100;
+bool settingsMenuOpen = false;
+SettingsMenuPage settingsMenuPage = SettingsMenuPage::Closed;
+size_t mainMenuSelection = 0;
+size_t acquisitionMenuSelection = 0;
+size_t boundsMenuSelection = 0;
+size_t valueMenuSelection = 0;
 bool networkAvailable = false;
 bool otaAvailable = false;
 bool webServerAvailable = false;
@@ -129,8 +149,14 @@ uint64_t acquisitionTotalSamples = 0;
 uint64_t acquisitionElapsedUs[AcquisitionHistoryCapacity] = {};
 uint16_t acquisitionMillivolts[AcquisitionHistoryCapacity] = {};
 uint64_t activeTraceId = 0;
+constexpr uint16_t ColorLightRed = 0xFE18; // RGB565: rouge clair
 
 constexpr uint32_t AllowedSamplingIntervalsMs[] = {100, 200, 500, 1000, 2000, 5000, 10000, 30000};
+constexpr float AllowedVoltagePresets[] = {0.0f, 3.5f, 5.5f, 10.0f, 20.0f, 33.0f};
+
+void closeSettingsMenu(bool redrawWait);
+void refreshSettingsMenuFromState();
+void applyYAxisSettings();
 
 // La configuration Wi-Fi est conservée en EEPROM par GupWiFi.
 GupWiFi wifiManager;
@@ -193,8 +219,8 @@ void drawMenuFrame(const char *title, const char *const options[], size_t option
 
     mylcd.setBackgroundColor(COLOR_BLACK);
     mylcd.setFont(Terminal6x8);
-    const String nextLabel = "Suivant";
-    const String chooseLabel = "Choisir";
+    const String nextLabel = "+ Haut / - Bas";
+    const String chooseLabel = "Enter: OK";
     const int leftLabelX = leftButtonLeft + ((leftButtonRight - leftButtonLeft) - nextLabel.length() * 6) / 2;
     const int rightLabelX = rightButtonLeft + ((rightButtonRight - rightButtonLeft) - chooseLabel.length() * 6) / 2;
     mylcd.drawText(leftLabelX, footerTop + 7, nextLabel, COLOR_WHITE);
@@ -204,45 +230,55 @@ void drawMenuFrame(const char *title, const char *const options[], size_t option
 
 void discardBootButtonEvents()
 {
-    while (digitalRead(PinBoutonSS) == LOW || digitalRead(PinBoutonMoins) == LOW)
+    while (digitalRead(PinBoutonPlus) == LOW || digitalRead(PinBoutonMoins) == LOW ||
+           digitalRead(PinBoutonEnter) == LOW)
     {
-        BoutonStartStop.Surveille();
+        BoutonPlus.Surveille();
         BoutonMoins.Surveille();
-        BoutonStartStop.EventBouton();
+        BoutonEnter.Surveille();
+        BoutonPlus.EventBouton();
         BoutonMoins.EventBouton();
+        BoutonEnter.EventBouton();
         delay(10);
     }
 
     delay(60);
-    BoutonStartStop.Surveille();
+    BoutonPlus.Surveille();
     BoutonMoins.Surveille();
-    BoutonStartStop.EventBouton();
+    BoutonEnter.Surveille();
+    BoutonPlus.EventBouton();
     BoutonMoins.EventBouton();
+    BoutonEnter.EventBouton();
 }
 
 size_t selectMenuOption(const char *title, const char *const options[], size_t optionCount, size_t initialOption)
 {
     size_t selectedOption = initialOption % optionCount;
-    BoutonStartStop.FlagLongPressRafale = false;
+    BoutonPlus.FlagLongPressRafale = false;
     BoutonMoins.FlagLongPressRafale = false;
+    BoutonEnter.FlagLongPressRafale = false;
     drawMenuFrame(title, options, optionCount, selectedOption);
     discardBootButtonEvents();
 
     while (true)
     {
-        BoutonStartStop.Surveille();
+        BoutonPlus.Surveille();
         BoutonMoins.Surveille();
-        const bool validate = BoutonStartStop.EventBouton();
-        const bool advance = BoutonMoins.EventBouton();
+        BoutonEnter.Surveille();
+        const bool validate = BoutonEnter.EventBouton();
+        const bool moveUp = BoutonPlus.EventBouton();
+        const bool moveDown = BoutonMoins.EventBouton();
 
         if (validate)
         {
             return selectedOption;
         }
-        if (advance)
+        if (moveUp || moveDown)
         {
             const size_t previousOption = selectedOption;
-            selectedOption = (selectedOption + 1) % optionCount;
+            selectedOption = moveUp
+                                 ? (selectedOption + optionCount - 1) % optionCount
+                                 : (selectedOption + 1) % optionCount;
             drawMenuOptionOutline(previousOption, COLOR_BLACK);
             drawMenuOptionOutline(selectedOption, COLOR_GREENYELLOW);
         }
@@ -322,7 +358,7 @@ const char WebScopePage[] PROGMEM = R"rawliteral(
       <button class="button" id="scale-toggle" type="button" aria-pressed="false">Échelle Y : fixe</button>
       <div id="fixed-bounds" class="setting-group">
         <div class="setting-group"><label class="setting-label" for="ymin"><span>Vmin</span><output id="ymin-value" for="ymin">0,0 V</output></label><input id="ymin" type="range" min="0" max="31.9" step="0.1" value="0"></div>
-        <div class="setting-group"><label class="setting-label" for="ymax"><span>Vmax</span><output id="ymax-value" for="ymax">32,0 V</output></label><input id="ymax" type="range" min="0.1" max="32" step="0.1" value="32"></div>
+        <div class="setting-group"><label class="setting-label" for="ymax"><span>Vmax</span><output id="ymax-value" for="ymax">33,00 V</output></label><input id="ymax" type="range" min="0.1" max="33" step="0.1" value="33"></div>
       </div>
     </div>
     <fieldset id="sample-rates"><legend>Période d’échantillonnage</legend>
@@ -384,17 +420,17 @@ async function sendCommand(action,extra={}){
   }catch(error){commandMessage=error.message||'Appareil inaccessible';showMessage(commandMessage);}
 }
 async function resetTrace(){if(confirm('Effacer tous les points enregistrés ?'))await sendCommand('reset');}
-function maxSensorVoltage(){const value=Number(state&&state.max_sensor_voltage);return Number.isFinite(value)&&value>0?value:32;}
+function maxScaleVoltage(){const value=Number(state&&state.max_scale_voltage);return Number.isFinite(value)&&value>0?value:33;}
 function setRangeControls(minValue,maxValue){
   const minInput=$('ymin'),maxInput=$('ymax');
-  minInput.max=(maxValue-0.1).toFixed(1);maxInput.min=(minValue+0.1).toFixed(1);
+  minInput.min='0';minInput.max=(maxValue-0.1).toFixed(1);maxInput.min=(minValue+0.1).toFixed(1);maxInput.max=maxScaleVoltage().toFixed(1);
   minInput.value=Number(minValue).toFixed(1);maxInput.value=Number(maxValue).toFixed(1);
   $('ymin-value').value=Number(minValue).toFixed(1)+' V';$('ymax-value').value=Number(maxValue).toFixed(1)+' V';
 }
 function syncRangeControls(changed){
   let minValue=Number($('ymin').value),maxValue=Number($('ymax').value);
   if(changed==='min'&&minValue>=maxValue)minValue=Math.max(0,Math.round((maxValue-0.1)*10)/10);
-  if(changed==='max'&&maxValue<=minValue)maxValue=Math.min(maxSensorVoltage(),Math.round((minValue+0.1)*10)/10);
+  if(changed==='max'&&maxValue<=minValue)maxValue=Math.min(maxScaleVoltage(),Math.round((minValue+0.1)*10)/10);
   setRangeControls(minValue,maxValue);return {minValue,maxValue};
 }
 async function saveYAxisRange(){
@@ -755,16 +791,6 @@ String traceIdToString()
     return String(buffer);
 }
 
-void setStatusLine(const char *status)
-{
-    if (standaloneApMode)
-    {
-        return;
-    }
-    mylcd.setFont(Terminal6x8);
-    mylcd.drawText(0, LargScreen - 8, String(status) + "                ", COLOR_GREENYELLOW);
-}
-
 void drawStandaloneAccessScreen()
 {
     mylcd.fillRectangle(0, 0, HautScreen, LargScreen, COLOR_BLACK);
@@ -797,32 +823,34 @@ void drawWebAccessInfo()
     mylcd.setBackgroundColor(COLOR_BLACK);
     mylcd.setFont(Terminal6x8);
     mylcd.drawText(0, y, String("http://") + WiFi.localIP().toString(), COLOR_LIGHTCYAN);
-    waitDisplayInitialized = false;
+    measurementBannerInitialized = false;
 }
 
-void drawWaitMeasurement(bool force = false)
+void drawMeasurementBanner(bool force = false)
 {
-    if (standaloneApMode || webAddressVisible)
+    if (standaloneApMode || settingsMenuOpen ||
+        (webAddressVisible && runtimeMode != RuntimeMode::Record))
     {
         return;
     }
+    const uint16_t bannerColor = runtimeMode == RuntimeMode::Record ? ColorLightRed : COLOR_WHITE;
     const int y = LargScreen - 16;
     char valueText[32];
     snprintf(valueText, sizeof(valueText), "%6.2f V %7.1f mA", busvoltage, current_mA);
     const String formatted(valueText);
 
-    if (!waitDisplayInitialized)
+    if (!measurementBannerInitialized)
     {
-        mylcd.fillRectangle(0, y, HautScreen, LargScreen, COLOR_WHITE);
-        waitDisplayInitialized = true;
-        lastWaitDisplayText = "";
+        mylcd.fillRectangle(0, y, HautScreen, LargScreen, bannerColor);
+        measurementBannerInitialized = true;
+        lastMeasurementBannerText = "";
     }
-    if (force || formatted != lastWaitDisplayText)
+    if (force || formatted != lastMeasurementBannerText)
     {
-        mylcd.setBackgroundColor(COLOR_WHITE);
+        mylcd.setBackgroundColor(bannerColor);
         mylcd.setFont(Terminal11x16);
         mylcd.drawText(0, y, formatted, COLOR_NAVY);
-        lastWaitDisplayText = formatted;
+        lastMeasurementBannerText = formatted;
     }
     mylcd.setBackgroundColor(COLOR_BLACK);
     mylcd.setFont(Terminal6x8);
@@ -841,6 +869,25 @@ void refreshScope()
     else
     {
         MonAxe.ClearAll();
+    }
+}
+
+void redrawWaitScreen()
+{
+    webAddressVisible = false;
+    webAddressExpiresAtMs = 0;
+    measurementBannerInitialized = false;
+    MonAxe.LastNbVal1 = 0;
+    MonAxe.InitAxes();
+    applyYAxisSettings();
+    refreshScope();
+    if (standaloneApMode)
+    {
+        drawStandaloneAccessScreen();
+    }
+    else
+    {
+        drawMeasurementBanner(true);
     }
 }
 
@@ -935,6 +982,55 @@ void rebuildLcdWindow(uint64_t firstSequence)
     refreshScope();
 }
 
+void drawLcdCursorValue()
+{
+    uint64_t elapsedUs = 0;
+    uint16_t millivolts = 0;
+    char cursorValue[32];
+    const bool hasSample = readSample(cursorSequence, elapsedUs, millivolts);
+    if (hasSample)
+    {
+        snprintf(cursorValue, sizeof(cursorValue), "t:%.2fs y:%.3fV",
+                 static_cast<double>(elapsedUs) / 1000000.0,
+                 static_cast<double>(millivolts) / 1000.0);
+    }
+    else
+    {
+        snprintf(cursorValue, sizeof(cursorValue), "t: -- s y: -- V");
+    }
+
+    const int bannerY = LargScreen - 16;
+    mylcd.fillRectangle(0, bannerY, HautScreen, LargScreen, COLOR_LIGHTGREEN);
+    mylcd.setBackgroundColor(COLOR_LIGHTGREEN);
+    mylcd.setFont(Terminal11x16);
+    String cursorText(cursorValue);
+    int textWidth = mylcd.getTextWidth(cursorText);
+    if (textWidth > HautScreen && hasSample)
+    {
+        // Pour les durées longues, on garde la hauteur de police mais on resserre
+        // l'espacement entre caractères afin de faire tenir les deux valeurs.
+        snprintf(cursorValue, sizeof(cursorValue), "t%.2fs%.3fV",
+                 static_cast<double>(elapsedUs) / 1000000.0,
+                 static_cast<double>(millivolts) / 1000.0);
+        cursorText = cursorValue;
+        textWidth = static_cast<int>(mylcd.getTextWidth(cursorText)) -
+                    static_cast<int>(cursorText.length()) + 1;
+        int textX = max(0, (HautScreen - textWidth) / 2);
+        for (size_t i = 0; i < cursorText.length(); ++i)
+        {
+            const uint16_t characterWidth = mylcd.drawChar(textX, bannerY, cursorText.charAt(i), COLOR_BLACK);
+            textX += characterWidth;
+        }
+    }
+    else
+    {
+        const int textX = max(0, (HautScreen - textWidth) / 2);
+        mylcd.drawText(textX, bannerY, cursorText, COLOR_BLACK);
+    }
+    mylcd.setBackgroundColor(COLOR_BLACK);
+    mylcd.setFont(Terminal6x8);
+}
+
 void redrawLcdCursor()
 {
     if (cursorSequence < lcdWindowFirstSequence || MonAxe.NbVal1 <= 0)
@@ -945,11 +1041,14 @@ void redrawLcdCursor()
     if (cursorIndex >= 0 && cursorIndex < MonAxe.NbVal1)
     {
         MonAxe.drawCursor(cursorIndex, COLOR_LIGHTGREEN);
+        drawLcdCursorValue();
     }
 }
 
 void clearTrace()
 {
+    const bool settingsWereOpen = settingsMenuOpen;
+    closeSettingsMenu(false);
     if (runtimeMode == RuntimeMode::Cursor && cursorIndex >= 0 && cursorIndex < MonAxe.NbVal1)
     {
         MonAxe.drawCursor(cursorIndex, COLOR_BLACK);
@@ -957,16 +1056,672 @@ void clearTrace()
     runtimeMode = RuntimeMode::Wait;
     cursorIndex = -1;
     cursorSequence = 0;
+    MonAxe.SetCoordinatePointVisible(true);
+    BoutonPlus.FlagLongPressRafale = false;
     BoutonMoins.FlagLongPressRafale = false;
     clearAcquisitionHistory();
     MonAxe.NbVal1 = 0;
     indiceLecture = 0;
     Flag_efface_record_qd_enreg = false;
-    applyYAxisSettings();
-    refreshScope();
     timer_measure.Init(200);
     timer_wait_display.Reset();
-    drawWaitMeasurement(true);
+    measurementBannerInitialized = false;
+    if (settingsWereOpen || standaloneApMode)
+    {
+        redrawWaitScreen();
+    }
+    else
+    {
+        applyYAxisSettings();
+        refreshScope();
+        drawMeasurementBanner(true);
+    }
+}
+
+constexpr size_t SettingsMenuVisibleRows = 7;
+constexpr int SettingsMenuFirstRowY = 22;
+constexpr int SettingsMenuRowHeight = 15;
+constexpr int SettingsMenuRowGap = 2;
+constexpr int SettingsMenuRowLeft = 10;
+constexpr int SettingsMenuRowRight = HautScreen - 10;
+bool settingsMenuPainted = false;
+SettingsMenuPage paintedSettingsPage = SettingsMenuPage::Closed;
+String paintedSettingsTitle;
+String paintedSettingsLabels[10];
+bool paintedSettingsDisabled[10] = {};
+size_t paintedSettingsCount = 0;
+size_t paintedSettingsSelection = 0;
+size_t paintedSettingsWindowStart = 0;
+
+String formatSettingsVoltage(float value, uint8_t decimals)
+{
+    char buffer[16];
+    snprintf(buffer, sizeof(buffer), "%.*f", decimals, static_cast<double>(value));
+    return String(buffer);
+}
+
+String formatSamplingInterval(uint32_t intervalMs)
+{
+    char buffer[20];
+    if (intervalMs < 1000)
+    {
+        snprintf(buffer, sizeof(buffer), "%.1f s", static_cast<double>(intervalMs) / 1000.0);
+    }
+    else
+    {
+        snprintf(buffer, sizeof(buffer), "%lu s", static_cast<unsigned long>(intervalMs / 1000));
+    }
+    return String(buffer);
+}
+
+size_t currentSettingsSelection()
+{
+    switch (settingsMenuPage)
+    {
+    case SettingsMenuPage::Main:
+        return mainMenuSelection;
+    case SettingsMenuPage::Acquisition:
+        return acquisitionMenuSelection;
+    case SettingsMenuPage::VoltageBounds:
+        return boundsMenuSelection;
+    case SettingsMenuPage::VminValues:
+    case SettingsMenuPage::VmaxValues:
+        return valueMenuSelection;
+    case SettingsMenuPage::Closed:
+        break;
+    }
+    return 0;
+}
+
+void setCurrentSettingsSelection(size_t selection)
+{
+    switch (settingsMenuPage)
+    {
+    case SettingsMenuPage::Main:
+        mainMenuSelection = selection;
+        break;
+    case SettingsMenuPage::Acquisition:
+        acquisitionMenuSelection = selection;
+        break;
+    case SettingsMenuPage::VoltageBounds:
+        boundsMenuSelection = selection;
+        break;
+    case SettingsMenuPage::VminValues:
+    case SettingsMenuPage::VmaxValues:
+        valueMenuSelection = selection;
+        break;
+    case SettingsMenuPage::Closed:
+        break;
+    }
+}
+
+size_t buildVoltageChoices(bool forVmax, float *choices)
+{
+    size_t count = 0;
+    const size_t presetCount = sizeof(AllowedVoltagePresets) / sizeof(AllowedVoltagePresets[0]);
+    for (size_t i = 0; i < presetCount; ++i)
+    {
+        const float value = AllowedVoltagePresets[i];
+        if (!forVmax && i == presetCount - 1)
+        {
+            // 33 V is reserved for Vmax so that Vmax can always exceed Vmin.
+            continue;
+        }
+        if (forVmax && value <= fixedYMin)
+        {
+            continue;
+        }
+        choices[count++] = value;
+    }
+    return count;
+}
+
+size_t nearestChoiceIndex(const float *choices, size_t count, float currentValue)
+{
+    if (count == 0)
+    {
+        return 0;
+    }
+    size_t nearest = 0;
+    float nearestDistance = fabsf(choices[0] - currentValue);
+    for (size_t i = 1; i < count; ++i)
+    {
+        const float distance = fabsf(choices[i] - currentValue);
+        if (distance < nearestDistance)
+        {
+            nearest = i;
+            nearestDistance = distance;
+        }
+    }
+    return nearest;
+}
+
+void buildSettingsMenuOptions(String *labels, bool *disabled, size_t &count, String &title)
+{
+    for (size_t i = 0; i < 10; ++i)
+    {
+        disabled[i] = false;
+    }
+
+    switch (settingsMenuPage)
+    {
+    case SettingsMenuPage::Main:
+        title = "REGLAGES";
+        count = 5;
+        labels[0] = autoScaleYEnabled ? "Echelle [AUTO]" : "Echelle [FIXE]";
+        labels[1] = String("Acquisition ") + formatSamplingInterval(samplingIntervalMs);
+        labels[2] = autoScaleYEnabled
+                        ? "Vmin/Vmax - Inactif"
+                        : String("Vmin ") + formatSettingsVoltage(fixedYMin, 1) + " V / Vmax " +
+                              formatSettingsVoltage(fixedYMax, 2) + " V";
+        labels[3] = "Effacer la trace";
+        labels[4] = "Retour Attente";
+        disabled[2] = autoScaleYEnabled;
+        break;
+
+    case SettingsMenuPage::Acquisition:
+        title = "ACQUISITION";
+        count = sizeof(AllowedSamplingIntervalsMs) / sizeof(AllowedSamplingIntervalsMs[0]);
+        for (size_t i = 0; i < count; ++i)
+        {
+            labels[i] = formatSamplingInterval(AllowedSamplingIntervalsMs[count - 1 - i]);
+        }
+        labels[count++] = "Retour";
+        break;
+
+    case SettingsMenuPage::VoltageBounds:
+        title = "VMIN / VMAX";
+        count = 3;
+        labels[0] = String("Vmin : ") + formatSettingsVoltage(fixedYMin, 1) + " V";
+        labels[1] = String("Vmax : ") + formatSettingsVoltage(fixedYMax, 2) + " V";
+        labels[2] = "Retour";
+        break;
+
+    case SettingsMenuPage::VminValues:
+    case SettingsMenuPage::VmaxValues:
+    {
+        const bool forVmax = settingsMenuPage == SettingsMenuPage::VmaxValues;
+        title = forVmax
+                    ? String("VMAX ") + formatSettingsVoltage(fixedYMax, 2) + " > " +
+                          formatSettingsVoltage(fixedYMin, 1)
+                    : String("VMIN ") + formatSettingsVoltage(fixedYMin, 1) + " < " +
+                          formatSettingsVoltage(fixedYMax, 2);
+        float choices[6];
+        count = buildVoltageChoices(forVmax, choices);
+        for (size_t i = 0; i < count; ++i)
+        {
+            labels[i] = formatSettingsVoltage(choices[count - 1 - i], 1) + " V";
+        }
+        labels[count++] = "Retour";
+        break;
+    }
+
+    case SettingsMenuPage::Closed:
+        title = "";
+        count = 0;
+        break;
+    }
+}
+
+size_t settingsWindowStart(size_t selection, size_t optionCount)
+{
+    if (optionCount <= SettingsMenuVisibleRows)
+    {
+        return 0;
+    }
+    return (selection / SettingsMenuVisibleRows) * SettingsMenuVisibleRows;
+}
+
+void drawSettingsMenuHeader(const String &title, size_t selection, size_t optionCount)
+{
+    const String heading = title + " " + String(selection + 1) + "/" + String(optionCount);
+    mylcd.setBackgroundColor(COLOR_BLACK);
+    mylcd.setFont(Terminal6x8);
+    const int headingWidth = heading.length() * 6;
+    mylcd.drawText(max(0, (HautScreen - headingWidth) / 2), 8, heading, COLOR_LIGHTCYAN);
+}
+
+void drawSettingsMenuRow(const String *labels, const bool *disabled,
+                         size_t optionIndex, size_t row, size_t selection)
+{
+    const int top = SettingsMenuFirstRowY + static_cast<int>(row) * (SettingsMenuRowHeight + SettingsMenuRowGap);
+    const int bottom = top + SettingsMenuRowHeight;
+    mylcd.fillRectangle(SettingsMenuRowLeft + 1, top + 1, SettingsMenuRowRight - 1, bottom - 1, COLOR_BLACK);
+    mylcd.setBackgroundColor(COLOR_BLACK);
+    mylcd.setFont(Terminal6x8);
+    mylcd.drawText(SettingsMenuRowLeft + 7, top + 3, labels[optionIndex],
+                   disabled[optionIndex] ? COLOR_GRAY : COLOR_WHITE);
+    if (optionIndex == selection && !disabled[optionIndex])
+    {
+        drawMenuOutline(SettingsMenuRowLeft, top, SettingsMenuRowRight, bottom, COLOR_GREENYELLOW);
+    }
+    mylcd.setFont(Terminal6x8);
+}
+
+void drawSettingsMenuRows(const String *labels, const bool *disabled, size_t optionCount,
+                          size_t selection, size_t windowStart)
+{
+    for (size_t row = 0; row < SettingsMenuVisibleRows && windowStart + row < optionCount; ++row)
+    {
+        drawSettingsMenuRow(labels, disabled, windowStart + row, row, selection);
+    }
+}
+
+void drawSettingsMenuFooter()
+{
+    constexpr int footerTop = 148;
+    constexpr int footerBottom = 170;
+    constexpr int leftButtonLeft = 10;
+    constexpr int leftButtonRight = 94;
+    constexpr int rightButtonLeft = 126;
+    constexpr int rightButtonRight = HautScreen - 10;
+    drawMenuOutline(leftButtonLeft, footerTop, leftButtonRight, footerBottom, COLOR_WHITE);
+    drawMenuOutline(rightButtonLeft, footerTop, rightButtonRight, footerBottom, COLOR_WHITE);
+
+    mylcd.setBackgroundColor(COLOR_BLACK);
+    mylcd.setFont(Terminal6x8);
+    const String nextLabel = "+ Haut / - Bas";
+    const String chooseLabel = "Enter: OK";
+    const int leftLabelX = leftButtonLeft + ((leftButtonRight - leftButtonLeft) - nextLabel.length() * 6) / 2;
+    const int rightLabelX = rightButtonLeft + ((rightButtonRight - rightButtonLeft) - chooseLabel.length() * 6) / 2;
+    mylcd.drawText(leftLabelX, footerTop + 7, nextLabel, COLOR_WHITE);
+    mylcd.drawText(rightLabelX, footerTop + 7, chooseLabel, COLOR_WHITE);
+}
+
+void drawSettingsMenu(bool fullRedraw)
+{
+    if (!settingsMenuOpen)
+    {
+        return;
+    }
+
+    String labels[10];
+    bool disabled[10];
+    size_t count = 0;
+    String title;
+    buildSettingsMenuOptions(labels, disabled, count, title);
+    if (count == 0)
+    {
+        return;
+    }
+
+    size_t selection = currentSettingsSelection();
+    if (selection >= count)
+    {
+        selection = 0;
+        setCurrentSettingsSelection(selection);
+    }
+    if (disabled[selection])
+    {
+        selection = 0;
+        setCurrentSettingsSelection(selection);
+    }
+    const size_t windowStart = settingsWindowStart(selection, count);
+
+    const bool firstPaint = fullRedraw || !settingsMenuPainted;
+    const bool pageChanged = !firstPaint && paintedSettingsPage != settingsMenuPage;
+    const bool windowChanged = !firstPaint && paintedSettingsWindowStart != windowStart;
+    const bool countChanged = !firstPaint && paintedSettingsCount != count;
+    const bool redrawVisibleRows = firstPaint || pageChanged || windowChanged || countChanged;
+    const bool headerChanged = firstPaint || redrawVisibleRows || paintedSettingsTitle != title ||
+                               paintedSettingsSelection != selection || paintedSettingsCount != count;
+
+    if (firstPaint)
+    {
+        mylcd.fillRectangle(0, 0, HautScreen, LargScreen, COLOR_BLACK);
+        drawSettingsMenuHeader(title, selection, count);
+        drawSettingsMenuRows(labels, disabled, count, selection, windowStart);
+        drawSettingsMenuFooter();
+    }
+    else
+    {
+        if (headerChanged)
+        {
+            mylcd.fillRectangle(0, 0, HautScreen, 23, COLOR_BLACK);
+            drawSettingsMenuHeader(title, selection, count);
+        }
+        if (redrawVisibleRows)
+        {
+            mylcd.fillRectangle(0, SettingsMenuFirstRowY - 2, HautScreen, 143, COLOR_BLACK);
+            drawSettingsMenuRows(labels, disabled, count, selection, windowStart);
+        }
+        else
+        {
+            if (paintedSettingsSelection != selection &&
+                paintedSettingsSelection >= paintedSettingsWindowStart &&
+                paintedSettingsSelection < paintedSettingsWindowStart + SettingsMenuVisibleRows &&
+                paintedSettingsSelection < paintedSettingsCount &&
+                !paintedSettingsDisabled[paintedSettingsSelection])
+            {
+                const size_t oldRow = paintedSettingsSelection - paintedSettingsWindowStart;
+                const int oldTop = SettingsMenuFirstRowY +
+                                   static_cast<int>(oldRow) * (SettingsMenuRowHeight + SettingsMenuRowGap);
+                drawMenuOutline(SettingsMenuRowLeft, oldTop, SettingsMenuRowRight,
+                                oldTop + SettingsMenuRowHeight, COLOR_BLACK);
+            }
+
+            for (size_t row = 0; row < SettingsMenuVisibleRows && windowStart + row < count; ++row)
+            {
+                const size_t optionIndex = windowStart + row;
+                if (optionIndex >= paintedSettingsCount || labels[optionIndex] != paintedSettingsLabels[optionIndex] ||
+                    disabled[optionIndex] != paintedSettingsDisabled[optionIndex])
+                {
+                    drawSettingsMenuRow(labels, disabled, optionIndex, row, selection);
+                }
+            }
+
+            if (paintedSettingsSelection != selection && !disabled[selection])
+            {
+                const size_t newRow = selection - windowStart;
+                const int newTop = SettingsMenuFirstRowY +
+                                   static_cast<int>(newRow) * (SettingsMenuRowHeight + SettingsMenuRowGap);
+                drawMenuOutline(SettingsMenuRowLeft, newTop, SettingsMenuRowRight,
+                                newTop + SettingsMenuRowHeight, COLOR_GREENYELLOW);
+            }
+        }
+    }
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        paintedSettingsLabels[i] = labels[i];
+        paintedSettingsDisabled[i] = disabled[i];
+    }
+    paintedSettingsPage = settingsMenuPage;
+    paintedSettingsTitle = title;
+    paintedSettingsCount = count;
+    paintedSettingsSelection = selection;
+    paintedSettingsWindowStart = windowStart;
+    settingsMenuPainted = true;
+}
+
+void openSettingsMenu()
+{
+    if (runtimeMode != RuntimeMode::Wait || standaloneApMode || settingsMenuOpen)
+    {
+        return;
+    }
+    settingsMenuOpen = true;
+    settingsMenuPage = SettingsMenuPage::Main;
+    mainMenuSelection = 0;
+    webAddressVisible = false;
+    webAddressExpiresAtMs = 0;
+    settingsMenuPainted = false;
+    drawSettingsMenu(true);
+}
+
+void closeSettingsMenu(bool redrawWait)
+{
+    const bool wasOpen = settingsMenuOpen;
+    settingsMenuOpen = false;
+    settingsMenuPage = SettingsMenuPage::Closed;
+    settingsMenuPainted = false;
+    webAddressVisible = false;
+    webAddressExpiresAtMs = 0;
+    if (redrawWait && wasOpen && runtimeMode == RuntimeMode::Wait)
+    {
+        timer_wait_display.Reset();
+        redrawWaitScreen();
+    }
+}
+
+void refreshSettingsMenuFromState()
+{
+    if (!settingsMenuOpen)
+    {
+        return;
+    }
+    if (autoScaleYEnabled && (settingsMenuPage == SettingsMenuPage::VoltageBounds ||
+                              settingsMenuPage == SettingsMenuPage::VminValues ||
+                              settingsMenuPage == SettingsMenuPage::VmaxValues))
+    {
+        settingsMenuPage = SettingsMenuPage::Main;
+        mainMenuSelection = 0;
+        drawSettingsMenu(false);
+        return;
+    }
+
+    if (settingsMenuPage == SettingsMenuPage::Acquisition)
+    {
+        const size_t count = sizeof(AllowedSamplingIntervalsMs) / sizeof(AllowedSamplingIntervalsMs[0]);
+        acquisitionMenuSelection = 0;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (AllowedSamplingIntervalsMs[i] == samplingIntervalMs)
+            {
+                acquisitionMenuSelection = count - 1 - i;
+                break;
+            }
+        }
+    }
+    else if (settingsMenuPage == SettingsMenuPage::VminValues || settingsMenuPage == SettingsMenuPage::VmaxValues)
+    {
+        const bool forVmax = settingsMenuPage == SettingsMenuPage::VmaxValues;
+        float choices[6];
+        const size_t count = buildVoltageChoices(forVmax, choices);
+        valueMenuSelection = count - 1 -
+                             nearestChoiceIndex(choices, count, forVmax ? fixedYMax : fixedYMin);
+    }
+    drawSettingsMenu(false);
+}
+
+void moveSettingsMenuSelection(int direction)
+{
+    if (!settingsMenuOpen || (direction != -1 && direction != 1))
+    {
+        return;
+    }
+    String labels[10];
+    bool disabled[10];
+    size_t count = 0;
+    String title;
+    buildSettingsMenuOptions(labels, disabled, count, title);
+    if (count == 0)
+    {
+        return;
+    }
+
+    const size_t oldSelection = currentSettingsSelection();
+    size_t nextSelection = oldSelection;
+    const bool numericChoices = settingsMenuPage == SettingsMenuPage::Acquisition ||
+                                settingsMenuPage == SettingsMenuPage::VminValues ||
+                                settingsMenuPage == SettingsMenuPage::VmaxValues;
+    for (size_t attempt = 0; attempt < count; ++attempt)
+    {
+        if (numericChoices)
+        {
+            if (direction < 0)
+            {
+                if (nextSelection == 0)
+                {
+                    break;
+                }
+                --nextSelection;
+            }
+            else
+            {
+                if (nextSelection + 1 >= count)
+                {
+                    break;
+                }
+                ++nextSelection;
+            }
+        }
+        else
+        {
+            nextSelection = direction < 0
+                                ? (nextSelection + count - 1) % count
+                                : (nextSelection + 1) % count;
+        }
+        if (!disabled[nextSelection])
+        {
+            break;
+        }
+    }
+    if (nextSelection == oldSelection)
+    {
+        return;
+    }
+    setCurrentSettingsSelection(nextSelection);
+    drawSettingsMenu(false);
+}
+
+void chooseSettingsMenuOption()
+{
+    if (!settingsMenuOpen)
+    {
+        return;
+    }
+
+    String labels[10];
+    bool disabled[10];
+    size_t count = 0;
+    String title;
+    buildSettingsMenuOptions(labels, disabled, count, title);
+    const size_t selection = currentSettingsSelection();
+    if (selection >= count || disabled[selection])
+    {
+        return;
+    }
+
+    switch (settingsMenuPage)
+    {
+    case SettingsMenuPage::Main:
+        if (selection == 0)
+        {
+            autoScaleYEnabled = !autoScaleYEnabled;
+            applyYAxisSettings();
+            drawSettingsMenu(false);
+        }
+        else if (selection == 1)
+        {
+            settingsMenuPage = SettingsMenuPage::Acquisition;
+            acquisitionMenuSelection = 0;
+            const size_t intervalCount = sizeof(AllowedSamplingIntervalsMs) / sizeof(AllowedSamplingIntervalsMs[0]);
+            for (size_t i = 0; i < intervalCount; ++i)
+            {
+                if (AllowedSamplingIntervalsMs[i] == samplingIntervalMs)
+                {
+                    acquisitionMenuSelection = intervalCount - 1 - i;
+                    break;
+                }
+            }
+            drawSettingsMenu(false);
+        }
+        else if (selection == 2 && !autoScaleYEnabled)
+        {
+            settingsMenuPage = SettingsMenuPage::VoltageBounds;
+            boundsMenuSelection = 0;
+            drawSettingsMenu(false);
+        }
+        else if (selection == 3)
+        {
+            clearTrace();
+        }
+        else if (selection == 4)
+        {
+            closeSettingsMenu(true);
+        }
+        break;
+
+    case SettingsMenuPage::Acquisition:
+        if (selection < sizeof(AllowedSamplingIntervalsMs) / sizeof(AllowedSamplingIntervalsMs[0]))
+        {
+            samplingIntervalMs = AllowedSamplingIntervalsMs[
+                sizeof(AllowedSamplingIntervalsMs) / sizeof(AllowedSamplingIntervalsMs[0]) - 1 - selection];
+            mainMenuSelection = 1;
+            settingsMenuPage = SettingsMenuPage::Main;
+            drawSettingsMenu(false);
+        }
+        else
+        {
+            mainMenuSelection = 1;
+            settingsMenuPage = SettingsMenuPage::Main;
+            drawSettingsMenu(false);
+        }
+        break;
+
+    case SettingsMenuPage::VoltageBounds:
+        if (selection == 0)
+        {
+            settingsMenuPage = SettingsMenuPage::VminValues;
+            float choices[6];
+            const size_t choiceCount = buildVoltageChoices(false, choices);
+            valueMenuSelection = choiceCount - 1 - nearestChoiceIndex(choices, choiceCount, fixedYMin);
+            drawSettingsMenu(false);
+        }
+        else if (selection == 1)
+        {
+            settingsMenuPage = SettingsMenuPage::VmaxValues;
+            float choices[6];
+            const size_t choiceCount = buildVoltageChoices(true, choices);
+            valueMenuSelection = choiceCount - 1 - nearestChoiceIndex(choices, choiceCount, fixedYMax);
+            drawSettingsMenu(false);
+        }
+        else
+        {
+            settingsMenuPage = SettingsMenuPage::Main;
+            mainMenuSelection = 2;
+            drawSettingsMenu(false);
+        }
+        break;
+
+    case SettingsMenuPage::VminValues:
+    {
+        float choices[6];
+        const size_t choiceCount = buildVoltageChoices(false, choices);
+        if (selection < choiceCount)
+        {
+            fixedYMin = choices[choiceCount - 1 - selection];
+            if (fixedYMin >= fixedYMax)
+            {
+                const size_t presetCount = sizeof(AllowedVoltagePresets) / sizeof(AllowedVoltagePresets[0]);
+                for (size_t i = 0; i < presetCount; ++i)
+                {
+                    if (AllowedVoltagePresets[i] > fixedYMin)
+                    {
+                        fixedYMax = AllowedVoltagePresets[i];
+                        break;
+                    }
+                }
+            }
+            applyYAxisSettings();
+            settingsMenuPage = SettingsMenuPage::VoltageBounds;
+            boundsMenuSelection = 0;
+            drawSettingsMenu(false);
+        }
+        else
+        {
+            settingsMenuPage = SettingsMenuPage::VoltageBounds;
+            boundsMenuSelection = 0;
+            drawSettingsMenu(false);
+        }
+        break;
+    }
+
+    case SettingsMenuPage::VmaxValues:
+    {
+        float choices[6];
+        const size_t choiceCount = buildVoltageChoices(true, choices);
+        if (selection < choiceCount)
+        {
+            fixedYMax = choices[choiceCount - 1 - selection];
+            applyYAxisSettings();
+            settingsMenuPage = SettingsMenuPage::VoltageBounds;
+            boundsMenuSelection = 1;
+            drawSettingsMenu(false);
+        }
+        else
+        {
+            settingsMenuPage = SettingsMenuPage::VoltageBounds;
+            boundsMenuSelection = 1;
+            drawSettingsMenu(false);
+        }
+        break;
+    }
+
+    case SettingsMenuPage::Closed:
+        break;
+    }
 }
 
 bool startRecording()
@@ -975,6 +1730,13 @@ bool startRecording()
     {
         return false;
     }
+
+    if (settingsMenuOpen)
+    {
+        closeSettingsMenu(true);
+    }
+    webAddressVisible = false;
+    webAddressExpiresAtMs = 0;
 
     if (Flag_efface_record_qd_enreg)
     {
@@ -1003,12 +1765,8 @@ bool startRecording()
     }
     refreshScope();
     runtimeMode = RuntimeMode::Record;
-    if (!standaloneApMode)
-    {
-        mylcd.fillRectangle(0, LargScreen - 16, HautScreen, LargScreen, COLOR_BLACK);
-    }
-    waitDisplayInitialized = false;
-    setStatusLine("Record");
+    measurementBannerInitialized = false;
+    drawMeasurementBanner(true);
     Serial.println("Mode RECORD");
     timer_measure.Init(samplingIntervalMs);
     timer_measure.Reset();
@@ -1030,7 +1788,8 @@ bool stopRecording()
     Flag_efface_record_qd_enreg = true;
     timer_measure.Init(200);
     timer_wait_display.Reset();
-    drawWaitMeasurement(true);
+    measurementBannerInitialized = false;
+    drawMeasurementBanner(true);
     Serial.println("Mode WAIT");
     return true;
 }
@@ -1047,15 +1806,18 @@ bool enterCursorMode()
     }
 
     runtimeMode = RuntimeMode::Cursor;
+    webAddressVisible = false;
+    webAddressExpiresAtMs = 0;
+    MonAxe.SetCoordinatePointVisible(false);
     cursorSequence = acquisitionTotalSamples - 1;
     lcdWindowFirstSequence = max(oldestSampleSequence(),
                                  acquisitionTotalSamples > NBValMAXLine
                                      ? acquisitionTotalSamples - NBValMAXLine
                                      : oldestSampleSequence());
+    BoutonPlus.FlagLongPressRafale = true;
     BoutonMoins.FlagLongPressRafale = true;
     rebuildLcdWindow(lcdWindowFirstSequence);
     redrawLcdCursor();
-    setStatusLine("CURSOR");
     Serial.println("Mode CURSOR");
     return true;
 }
@@ -1073,9 +1835,12 @@ bool exitCursorMode()
     }
     runtimeMode = RuntimeMode::Wait;
     cursorIndex = -1;
+    BoutonPlus.FlagLongPressRafale = false;
     BoutonMoins.FlagLongPressRafale = false;
+    MonAxe.SetCoordinatePointVisible(true);
     refreshScope();
-    drawWaitMeasurement(true);
+    measurementBannerInitialized = false;
+    drawMeasurementBanner(true);
     Serial.println("Mode Back WAIT");
     return true;
 }
@@ -1126,7 +1891,7 @@ bool moveLcdCursor(int delta)
     MonAxe.drawLine1(COLOR_LIGHTBLUE);
     cursorSequence = nextSequence;
     cursorIndex = static_cast<int>(cursorSequence - lcdWindowFirstSequence);
-    MonAxe.drawCursor(cursorIndex, COLOR_LIGHTGREEN);
+    redrawLcdCursor();
     return true;
 }
 
@@ -1188,6 +1953,7 @@ void sendState()
     json += String(",\"y_scale_mode\":\"") + (autoScaleYEnabled ? "auto" : "fixed") + "\"";
     json += ",\"sample_interval_ms\":" + String(samplingIntervalMs);
     json += ",\"max_sensor_voltage\":" + jsonNumber(ValMaxVoltmetre, 1);
+    json += ",\"max_scale_voltage\":" + jsonNumber(MaxYAxisScaleVoltage, 1);
     json += String(",\"clock_valid\":") + (captureClockValid ? "true" : "false");
     json += ",\"clock_anchor_epoch_ms\":" +
             (captureClockValid ? signed64ToString(captureClockAnchorEpochMs) : String("null"));
@@ -1256,7 +2022,11 @@ void handleWebCommand()
         }
         autoScaleYEnabled = requestedMode == "auto";
         applyYAxisSettings();
-        refreshScope();
+        if (!settingsMenuOpen)
+        {
+            refreshScope();
+        }
+        refreshSettingsMenuFromState();
         accepted = true;
     }
     else if (action == "set_y_range")
@@ -1274,9 +2044,9 @@ void handleWebCommand()
         const float requestedMin = wifiManager.server.arg("ymin").toFloat();
         const float requestedMax = wifiManager.server.arg("ymax").toFloat();
         if (!isfinite(requestedMin) || !isfinite(requestedMax) || requestedMin < 0.0f ||
-            requestedMax > ValMaxVoltmetre || requestedMin >= requestedMax)
+            requestedMax > MaxYAxisScaleVoltage || requestedMin >= requestedMax)
         {
-            sendCommandError(400, "il faut 0 ≤ Vmin < Vmax ≤ 32 V");
+            sendCommandError(400, "il faut 0 ≤ Vmin < Vmax ≤ 33 V");
             return;
         }
         const float roundedMin = roundf(requestedMin * 10.0f) / 10.0f;
@@ -1289,7 +2059,11 @@ void handleWebCommand()
         fixedYMin = roundedMin;
         fixedYMax = roundedMax;
         applyYAxisSettings();
-        refreshScope();
+        if (!settingsMenuOpen)
+        {
+            refreshScope();
+        }
+        refreshSettingsMenuFromState();
         accepted = true;
     }
     else if (action == "set_sampling_interval")
@@ -1306,6 +2080,7 @@ void handleWebCommand()
             return;
         }
         samplingIntervalMs = requestedInterval;
+        refreshSettingsMenuFromState();
         accepted = true;
     }
     else if (action == "reset")
@@ -1471,8 +2246,9 @@ bool startStandaloneAccessPoint()
 
 void setup()
 {
-    pinMode(PinBoutonSS, INPUT_PULLUP);
+    pinMode(PinBoutonPlus, INPUT_PULLUP);
     pinMode(PinBoutonMoins, INPUT_PULLUP);
+    pinMode(PinBoutonEnter, INPUT_PULLUP);
 
     Serial.begin(115200);
     delay(500);
@@ -1503,6 +2279,7 @@ void setup()
     // Aucun chemin réseau n'est démarré avant que l'utilisateur valide un choix.
     const BootMode bootMode = chooseBootMode();
     MonAxe.InitAxes();
+    applyYAxisSettings();
 
     bool shouldStartWebServer = false;
     if (bootMode == BootMode::Wifi)
@@ -1572,7 +2349,7 @@ void setup()
     }
     else
     {
-        drawWaitMeasurement(true);
+        drawMeasurementBanner(true);
     }
 }
 
@@ -1588,11 +2365,17 @@ void loop()
     }
     updateClockSynchronization();
 
-    BoutonStartStop.Surveille();
+    BoutonPlus.Surveille();
     BoutonMoins.Surveille();
-    if (!standaloneApMode && BoutonStartStop.EventBouton())
+    BoutonEnter.Surveille();
+
+    if (!standaloneApMode && BoutonEnter.EventBouton())
     {
-        if (BoutonStartStop.LongPress)
+        if (settingsMenuOpen)
+        {
+            chooseSettingsMenuOption();
+        }
+        else if (BoutonEnter.LongPress)
         {
             if (runtimeMode == RuntimeMode::Cursor)
             {
@@ -1605,7 +2388,7 @@ void loop()
         }
         else if (runtimeMode == RuntimeMode::Cursor)
         {
-            moveLcdCursor(1);
+            exitCursorMode();
         }
         else if (runtimeMode == RuntimeMode::Record)
         {
@@ -1617,37 +2400,59 @@ void loop()
         }
     }
 
-    if (!standaloneApMode && BoutonMoins.EventBouton())
+    if (!standaloneApMode && BoutonPlus.EventBouton())
     {
-        if (runtimeMode == RuntimeMode::Cursor)
+        if (settingsMenuOpen)
         {
-            moveLcdCursor(-1);
+            moveSettingsMenuSelection(-1);
         }
-        else if (runtimeMode == RuntimeMode::Wait && BoutonMoins.LongPress)
+        else if (runtimeMode == RuntimeMode::Cursor)
         {
-            Serial.println("Reset");
-            clearTrace();
+            moveLcdCursor(1);
+        }
+        else if (runtimeMode == RuntimeMode::Wait && !BoutonPlus.LongPress)
+        {
+            openSettingsMenu();
         }
     }
 
-    const bool shouldShowWebAddress = networkAvailable && runtimeMode == RuntimeMode::Wait && BoutonMoins.PositionBouton;
-    if (shouldShowWebAddress != webAddressVisible)
+    if (!standaloneApMode && BoutonMoins.EventBouton())
     {
-        webAddressVisible = shouldShowWebAddress;
-        if (webAddressVisible)
+        if (settingsMenuOpen)
         {
+            moveSettingsMenuSelection(1);
+        }
+        else if (runtimeMode == RuntimeMode::Cursor)
+        {
+            moveLcdCursor(-1);
+        }
+        else if (runtimeMode == RuntimeMode::Wait && !BoutonMoins.LongPress && networkAvailable)
+        {
+            webAddressVisible = true;
+            webAddressExpiresAtMs = millis() + 5000UL;
             drawWebAccessInfo();
         }
-        else if (runtimeMode == RuntimeMode::Wait)
+    }
+
+    const bool webAddressExpired = webAddressVisible &&
+                                   (runtimeMode != RuntimeMode::Wait || settingsMenuOpen ||
+                                    !networkAvailable ||
+                                    static_cast<int32_t>(millis() - webAddressExpiresAtMs) >= 0);
+    if (webAddressExpired)
+    {
+        webAddressVisible = false;
+        webAddressExpiresAtMs = 0;
+        timer_wait_display.Reset();
+        measurementBannerInitialized = false;
+        if (runtimeMode == RuntimeMode::Wait && !settingsMenuOpen)
         {
-            timer_wait_display.Reset();
-            drawWaitMeasurement(true);
+            drawMeasurementBanner(true);
         }
     }
 
     if (runtimeMode == RuntimeMode::Record)
     {
-        if (timer_measure.Check() && (standaloneApMode || !BoutonStartStop.PositionBouton))
+        if (timer_measure.Check() && (standaloneApMode || !BoutonEnter.PositionBouton))
         {
             timer_measure.Reset();
             indiceLecture++;
@@ -1661,6 +2466,7 @@ void loop()
             {
                 applyYAxisSettings();
             }
+            drawMeasurementBanner();
 
             if (MonAxe.NbVal1 > 1)
             {
@@ -1689,10 +2495,10 @@ void loop()
         current_mA = Sensor_ina3221.getCurrentAmps(INA3221_CHANNEL_1) * 1000.0f;
     }
 
-    if (runtimeMode == RuntimeMode::Wait && !webAddressVisible && timer_wait_display.Check())
+    if (runtimeMode == RuntimeMode::Wait && !webAddressVisible && !settingsMenuOpen && timer_wait_display.Check())
     {
         timer_wait_display.Reset();
-        drawWaitMeasurement();
+        drawMeasurementBanner();
     }
 
     led_record.Update();
